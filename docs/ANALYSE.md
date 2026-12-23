@@ -51,7 +51,7 @@ programme censé tourner toute la journée profite des garanties sur la mémoire
 | Capture | DXGI Desktop Duplication | Windows Graphics Capture impose une bordure jaune sur Windows 10 22H2 |
 | Compatibilité anti-triche | aucune injection dans les jeux | seul l'écran composé par Windows est lu |
 | Encodage | NVENC en direct (H.264, HEVC, AV1) | circuit dédié, processeur au repos |
-| Son | WASAPI : son du PC et micro, pistes séparées | natif, faible latence |
+| Son | WASAPI : son du PC ; micro en option, mélangé ou sur sa piste | natif, resynchronisé sur l'horloge de l'image |
 | Tampon | paquets déjà compressés, en mémoire vive | aucune écriture disque tant qu'aucun clip n'est demandé |
 | Sauvegarde | copie des paquets dans un MP4 | pas de réencodage, donc pas de perte |
 | Interface | processus séparé, lancé à la demande | coût nul une fois la fenêtre fermée |
@@ -66,8 +66,12 @@ Débit x durée / 8, vidéo seule. Le son ajoute environ 3 Mo pour 2 minutes.
 | 20 Mb/s | 75 Mo | 150 Mo | 300 Mo | 750 Mo |
 | 40 Mb/s | 150 Mo | 300 Mo | 600 Mo | 1 500 Mo |
 
-C'est le tampon, et non le langage, qui domine la mémoire. Le réglage prévu par
-défaut est HEVC 1080p 60 i/s à 15 Mb/s sur 2 minutes.
+C'est le tampon, et non le langage, qui domine la mémoire. L'application réserve
+environ 15 % de plus pour les pics de débit et l'image clé qui précède le clip.
+
+Réglage par défaut : H.264 1080p 60 i/s à 20 Mb/s sur 2 minutes. HEVC est plus
+efficace, mais Windows ne le lit pas sans extension ; il reste proposé en option,
+comme AV1.
 
 ## 5. Rangement des clips
 
@@ -77,3 +81,26 @@ Clips\
     <AAAA-MM-JJ>\
       <Jeu>_<AAAA-MM-JJ>_<HH-MM-SS>.mp4
 ```
+
+## 6. Résultats de l'application
+
+Mesures du 23/12/2026 sur la machine de référence, réglage par défaut, bureau avec
+une vidéo en lecture.
+
+| Mesure | Résultat |
+|---|---:|
+| Processeur (cycles réels, 15 s) | 0,42 % du total, soit 3,3 % d'un cœur |
+| Mémoire vive, tampon plein | 360 Mo, dont environ 300 Mo de vidéo |
+| Mémoire vidéo | 98 Mo |
+| GPU, partie 3D | 3 % |
+| Encodeur NVENC | 19 % |
+| Taille de l'agent | 0,6 Mo |
+
+| Vérification | Résultat |
+|---|---|
+| Clip de 2 min, 1080p 60 i/s | 7 278 images, aucune perdue |
+| 1080p 144 i/s HEVC, second écran, micro séparé | 1 692 images, aucune perdue |
+| Carte graphique chargée à 96 % par un calcul | 349 images, aucune perdue ; charge ralentie de moins de 3 %, dans la marge d'erreur |
+| H.264, HEVC, AV1 | décodés sans erreur par FFmpeg |
+
+Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesurer.

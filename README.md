@@ -3,11 +3,44 @@
 Enregistreur d'écran léger pour Windows : il garde les dernières minutes en mémoire
 et les sauvegarde en clip d'une simple combinaison de touches.
 
-## Fonctions prévues
-
-- Image et son (PC et micro), qualité réglable
-- Durée du clip et raccourci clavier au choix
+- Image et son du PC, micro en option (mélangé ou sur une piste séparée)
+- Durée de 10 s à 20 min, raccourci au choix (Ctrl + F8 par défaut)
+- Définition, images par seconde, débit et format (H.264, HEVC, AV1) réglables
 - Lancement au démarrage de Windows
-- Clips rangés par jeu et par date
+- Clips rangés par jeu puis par date, avec miniatures
 
-État : conception. Voir [l'analyse du langage et de l'architecture](docs/ANALYSE.md).
+Il faut Windows 10 ou 11 et une carte NVIDIA (AV1 : RTX 40 ou plus récente).
+
+## Utilisation
+
+Place `rec.exe` et `rec-ui.exe` dans le même dossier, puis lance `rec.exe`.
+L'agent s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le
+menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossier.
+
+| Commande | Effet |
+|---|---|
+| `rec.exe` | lance l'agent si besoin et ouvre l'interface |
+| `rec.exe --agent` | agent seul |
+| `rec.exe --save` | sauvegarde un clip |
+| `rec.exe --quit` | arrête l'agent |
+
+## Compilation
+
+```
+cargo build --release
+cargo test
+```
+
+## Organisation du code
+
+| Fichier | Rôle |
+|---|---|
+| `src/agent/video.rs` | capture de l'écran, curseur, conversion sur le GPU |
+| `src/nvenc/` | encodeur NVIDIA |
+| `src/agent/audio.rs` | son du PC et micro |
+| `src/ring.rs` | tampon circulaire |
+| `src/agent/clip.rs`, `src/mp4.rs` | sauvegarde sans réencodage |
+| `src/agent/game.rs` | détection du jeu |
+| `src/bin/rec-ui.rs` | interface |
+
+Choix techniques et mesures : [docs/ANALYSE.md](docs/ANALYSE.md).
