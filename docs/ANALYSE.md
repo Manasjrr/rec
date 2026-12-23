@@ -1,0 +1,79 @@
+# Choix du langage et de l'architecture
+
+Objectif : garder en permanence les 2 dernières minutes d'écran et de son, avec
+l'impact le plus faible possible sur les jeux.
+
+Machine de référence : i7-9700K (8 cœurs), RTX 4070 Ti, 24 Go de RAM, deux écrans
+1920x1080, Windows 10 22H2.
+
+## 1. Où part réellement la puissance
+
+Mesures du 23/12/2026 sur le bureau (hors jeu), avec FFmpeg : capture DXGI Desktop
+Duplication, puis encodage NVENC, sortie jetée. Une mesure de 7 secondes par ligne.
+
+| Réglage | CPU total | GPU (total du PC) | Encodeur NVENC |
+|---|---:|---:|---:|
+| 1080p 60 i/s H.264, 20 Mb/s | 0,03 % | 6 % | 10 % |
+| 1080p 60 i/s HEVC, 15 Mb/s | 0,06 % | 7 % | 9 % |
+| 1080p 144 i/s H.264, 40 Mb/s | 0,49 % | 5 % | 12 % |
+
+La colonne GPU inclut tout ce que le PC affichait déjà (11 % relevés avant le test).
+
+Conclusion : l'image ne doit jamais passer par le processeur. Elle reste dans la
+mémoire de la carte graphique, et NVENC, un circuit dédié, l'encode. Le langage ne
+fait que piloter ce circuit : il compte pour la mémoire, la régularité et la
+fiabilité, beaucoup moins pour la vitesse d'encodage.
+
+## 2. Comparaison des langages
+
+« Mesuré » : mémoire privée d'un programme vide sur cette machine. Le reste est une
+appréciation technique, pas une mesure.
+
+| Langage | Mémoire à vide | Pauses du ramasse-miettes | Accès DXGI / NVENC / WASAPI | Sécurité mémoire | Verdict |
+|---|---|---|---|---|---|
+| **Rust** | très faible, sans runtime | aucune | direct | vérifiée à la compilation | **retenu** |
+| C++ | très faible, sans runtime | aucune | direct, exemples officiels | manuelle | à égalité en vitesse, plus risqué |
+| Assembleur | minimale | aucune | très laborieux | aucune | aucun gain : le travail est fait par le GPU |
+| C# | 8,9 Mo (mesuré, .NET Framework) | oui | via interop | bonne | correct, moins régulier |
+| Python | 5,5 Mo (mesuré, sans bibliothèque) | oui, plus verrou global | via modules C | bonne | trop lent par image, lourd à distribuer |
+| Node.js / Electron | 14,6 Mo (mesuré, Node seul) | oui | via modules natifs | bonne | Electron ajoute un navigateur complet |
+| Ruby | non mesuré | oui | quasi inexistant | bonne | inadapté |
+
+Repère : l'overlay NVIDIA occupe 325 Mo répartis sur 5 processus au moment du test.
+
+**Rust** est retenu : même classe de performance que le C++, aucune pause, et un
+programme censé tourner toute la journée profite des garanties sur la mémoire.
+
+## 3. Choix techniques
+
+| Besoin | Choix | Raison |
+|---|---|---|
+| Capture | DXGI Desktop Duplication | Windows Graphics Capture impose une bordure jaune sur Windows 10 22H2 |
+| Compatibilité anti-triche | aucune injection dans les jeux | seul l'écran composé par Windows est lu |
+| Encodage | NVENC en direct (H.264, HEVC, AV1) | circuit dédié, processeur au repos |
+| Son | WASAPI : son du PC et micro, pistes séparées | natif, faible latence |
+| Tampon | paquets déjà compressés, en mémoire vive | aucune écriture disque tant qu'aucun clip n'est demandé |
+| Sauvegarde | copie des paquets dans un MP4 | pas de réencodage, donc pas de perte |
+| Interface | processus séparé, lancé à la demande | coût nul une fois la fenêtre fermée |
+
+## 4. Mémoire du tampon
+
+Débit x durée / 8, vidéo seule. Le son ajoute environ 3 Mo pour 2 minutes.
+
+| Débit | 30 s | 1 min | 2 min | 5 min |
+|---|---:|---:|---:|---:|
+| 15 Mb/s | 56 Mo | 113 Mo | 225 Mo | 563 Mo |
+| 20 Mb/s | 75 Mo | 150 Mo | 300 Mo | 750 Mo |
+| 40 Mb/s | 150 Mo | 300 Mo | 600 Mo | 1 500 Mo |
+
+C'est le tampon, et non le langage, qui domine la mémoire. Le réglage prévu par
+défaut est HEVC 1080p 60 i/s à 15 Mb/s sur 2 minutes.
+
+## 5. Rangement des clips
+
+```
+Clips\
+  <Jeu>\
+    <AAAA-MM-JJ>\
+      <Jeu>_<AAAA-MM-JJ>_<HH-MM-SS>.mp4
+```
