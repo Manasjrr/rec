@@ -17,8 +17,6 @@ use windows::Win32::System::Com::*;
 pub const RATE: i64 = 48_000;
 pub const FRAME: i64 = 1024;
 pub const BITRATE: u32 = 192_000;
-/// Retard propre à l'encodeur AAC de Windows, compensé à l'horodatage.
-const PRIMING: i64 = 1024;
 const POLL: Duration = Duration::from_millis(40);
 /// Marge laissée aux paquets en retard avant de considérer qu'il y a silence.
 const LATENESS: i64 = RATE / 10;
@@ -136,7 +134,8 @@ impl Drop for Stream {
     }
 }
 
-/// Encodeur AAC-LC fourni par Windows.
+/// Encodeur AAC-LC fourni par Windows. Mesuré avec une salve de test : le paquet n
+/// restitue bien les échantillons à partir de n * 1024, sans retard à compenser.
 struct Aac {
     mft: IMFTransform,
     out: IMFSample,
@@ -170,7 +169,7 @@ impl Aac {
             let out = MFCreateSample()?;
             out.AddBuffer(&MFCreateMemoryBuffer(size)?)?;
             mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-            Ok(Self { mft, out, time: start - PRIMING })
+            Ok(Self { mft, out, time: start })
         }
     }
 

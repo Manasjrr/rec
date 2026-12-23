@@ -13,7 +13,7 @@ fn main() {
         "--quit" => ipc::send(ipc::QUIT),
         _ => {
             if arg != "--agent" {
-                agent::open_ui();
+                agent::open_ui(&[]);
             }
             agent::run().map_err(|e| win::log(format!("démarrage impossible : {e}"))).is_ok()
         }

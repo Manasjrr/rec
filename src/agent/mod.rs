@@ -267,9 +267,9 @@ impl App {
     }
 }
 
-pub fn open_ui() {
+pub fn open_ui(args: &[&str]) {
     let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec-ui.exe");
-    if let Err(e) = std::process::Command::new(&exe).spawn() {
+    if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
         log(format!("interface introuvable ({}) : {e}", exe.display()));
     }
 }
@@ -303,7 +303,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             _ => {}
         },
         tray::WM_TRAY => match lp.0 as u32 & 0xFFFF {
-            WM_LBUTTONUP => open_ui(),
+            WM_LBUTTONUP => open_ui(&[]),
             WM_RBUTTONUP | WM_CONTEXTMENU => {
                 // L'emprunt est rendu avant le menu, qui traite lui-même des messages.
                 if let Some(paused) = with_app(|a| a.paused) {

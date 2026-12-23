@@ -81,7 +81,8 @@ pub fn menu(h: HWND, paused: bool) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let pause = HSTRING::from(if paused { "Reprendre l'enregistrement" } else { "Mettre en pause" });
-        let _ = AppendMenuW(m, MF_STRING, 100, w!("Ouvrir rec"));
+        let _ = AppendMenuW(m, MF_STRING, 100, w!("Mes clips"));
+        let _ = AppendMenuW(m, MF_STRING, 101, w!("Réglages"));
         let _ = AppendMenuW(m, MF_STRING, ipc::SAVE, w!("Sauvegarder un clip"));
         let _ = AppendMenuW(m, MF_STRING, ipc::TOGGLE_PAUSE, &pause);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
@@ -93,7 +94,8 @@ pub fn menu(h: HWND, paused: bool) {
         let _ = DestroyMenu(m);
         match id {
             0 => {}
-            100 => super::open_ui(),
+            100 => super::open_ui(&[]),
+            101 => super::open_ui(&["--settings"]),
             _ => {
                 let _ = PostMessageW(Some(h), ipc::WM_CMD, WPARAM(id), LPARAM(0));
             }
