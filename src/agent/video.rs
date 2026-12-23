@@ -1,0 +1,565 @@
+//! Capture de l'écran et encodage. L'image ne quitte jamais la carte graphique.
+use super::Shared;
+use crate::config::Config;
+use crate::nvenc::{bitstream, Encoder, Params, SURFACES};
+use crate::win::{self, now};
+use std::sync::atomic::Ordering::Relaxed;
+use windows::core::{w, Interface, Result as WResult};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::*;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Threading::*;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;
+
+/// Attente précise sans accélérer l'horloge globale de Windows.
+struct Timer(HANDLE);
+impl Timer {
+    fn new() -> WResult<Self> {
+        unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .map(Self)
+    }
+    fn wait_until(&self, t: i64) {
+        let d = t - now();
+        if d > 0 {
+            unsafe {
+                if SetWaitableTimer(self.0, &-d, 0, None, None, false).is_ok() {
+                    WaitForSingleObject(self.0, 1000);
+                }
+            }
+        }
+    }
+}
+impl Drop for Timer {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn texture(
+    dev: &ID3D11Device,
+    w: u32,
+    h: u32,
+    format: DXGI_FORMAT,
+    bind: D3D11_BIND_FLAG,
+    init: Option<&[u8]>,
+) -> WResult<ID3D11Texture2D> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind.0 as u32,
+        ..Default::default()
+    };
+    let data = init.map(|d| D3D11_SUBRESOURCE_DATA {
+        pSysMem: d.as_ptr().cast(),
+        SysMemPitch: w * 4,
+        SysMemSlicePitch: 0,
+    });
+    let mut t = None;
+    unsafe { dev.CreateTexture2D(&desc, data.as_ref().map(|d| d as *const _), Some(&mut t))? };
+    Ok(t.unwrap())
+}
+
+/// Forme du curseur : une couche normale et une couche d'inversion (curseur texte).
+struct Shape {
+    size: (u32, u32),
+    normal: Option<ID3D11ShaderResourceView>,
+    invert: Option<ID3D11ShaderResourceView>,
+}
+
+/// Convertit la forme reçue de Windows en deux images BGRA (normale, inversion).
+fn decode_shape(i: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, d: &[u8]) -> (u32, u32, Vec<u8>, Vec<u8>) {
+    let mono = i.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+    let masked = i.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32;
+    let (w, h) = (i.Width, if mono { i.Height / 2 } else { i.Height });
+    let n = (w * h * 4) as usize;
+    let (mut normal, mut invert) = (vec![0u8; n], vec![0u8; n]);
+    for y in 0..h {
+        for x in 0..w {
+            let o = ((y * w + x) * 4) as usize;
+            if mono {
+                let bit = |row: u32| {
+                    d.get((row * i.Pitch + x / 8) as usize).is_some_and(|b| b >> (7 - x % 8) & 1 == 1)
+                };
+                match (bit(y), bit(y + h)) {
+                    (false, xor) => normal[o..o + 4].copy_from_slice(&if xor { [255; 4] } else { [0, 0, 0, 255] }),
+                    (true, true) => invert[o..o + 4].fill(255),
+                    (true, false) => {}
+                }
+            } else {
+                let s = (y * i.Pitch + x * 4) as usize;
+                let Some(&[b, g, r, a]) = d.get(s..s + 4) else { continue };
+                if !masked {
+                    normal[o..o + 4].copy_from_slice(&[b, g, r, a]);
+                } else if a == 0 {
+                    normal[o..o + 4].copy_from_slice(&[b, g, r, 255]);
+                } else {
+                    invert[o..o + 4].copy_from_slice(&[b, g, r, 255]);
+                }
+            }
+        }
+    }
+    (w, h, normal, invert)
+}
+
+struct CursorPainter {
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    cb: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    alpha: ID3D11BlendState,
+    invert: ID3D11BlendState,
+}
+
+impl CursorPainter {
+    fn new(dev: &ID3D11Device) -> WResult<Self> {
+        let blend = |src, dst| -> WResult<ID3D11BlendState> {
+            let mut d = D3D11_BLEND_DESC::default();
+            d.RenderTarget[0] = D3D11_RENDER_TARGET_BLEND_DESC {
+                BlendEnable: true.into(),
+                SrcBlend: src,
+                DestBlend: dst,
+                BlendOp: D3D11_BLEND_OP_ADD,
+                SrcBlendAlpha: D3D11_BLEND_ZERO,
+                DestBlendAlpha: D3D11_BLEND_ONE,
+                BlendOpAlpha: D3D11_BLEND_OP_ADD,
+                RenderTargetWriteMask: 15,
+            };
+            let mut b = None;
+            unsafe { dev.CreateBlendState(&d, Some(&mut b))? };
+            Ok(b.unwrap())
+        };
+        unsafe {
+            let (mut vs, mut ps, mut cb, mut sampler) = (None, None, None, None);
+            dev.CreateVertexShader(include_bytes!("cursor_vs.cso"), None, Some(&mut vs))?;
+            dev.CreatePixelShader(include_bytes!("cursor_ps.cso"), None, Some(&mut ps))?;
+            dev.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 16,
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut cb),
+            )?;
+            dev.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_POINT,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            Ok(Self {
+                vs: vs.unwrap(),
+                ps: ps.unwrap(),
+                cb: cb.unwrap(),
+                sampler: sampler.unwrap(),
+                alpha: blend(D3D11_BLEND_ONE, D3D11_BLEND_INV_SRC_ALPHA)?,
+                invert: blend(D3D11_BLEND_INV_DEST_COLOR, D3D11_BLEND_INV_SRC_COLOR)?,
+            })
+        }
+    }
+
+    fn draw(&self, c: &ID3D11DeviceContext, src: &Source, shape: &Shape, pos: (i32, i32)) {
+        let (w, h) = (src.w as f32, src.h as f32);
+        let x = |v: f32| v / w * 2.0 - 1.0;
+        let y = |v: f32| 1.0 - v / h * 2.0;
+        let rect = [
+            x(pos.0 as f32),
+            y(pos.1 as f32),
+            x((pos.0 + shape.size.0 as i32) as f32),
+            y((pos.1 + shape.size.1 as i32) as f32),
+        ];
+        unsafe {
+            c.UpdateSubresource(&self.cb, 0, None, rect.as_ptr().cast(), 0, 0);
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
+            c.OMSetRenderTargets(Some(&[Some(src.target.clone())]), None);
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+            c.VSSetShader(&self.vs, None);
+            c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
+            c.PSSetShader(&self.ps, None);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            for (layer, blend) in [(&shape.normal, &self.alpha), (&shape.invert, &self.invert)] {
+                if let Some(v) = layer {
+                    c.OMSetBlendState(blend, None, u32::MAX);
+                    c.PSSetShaderResources(0, Some(&[Some(v.clone())]));
+                    c.Draw(4, 0);
+                }
+            }
+            c.OMSetRenderTargets(None, None);
+        }
+    }
+}
+
+/// Tout ce qui dépend de la taille de l'écran source.
+struct Source {
+    w: u32,
+    h: u32,
+    /// Dernière image du bureau, sans curseur.
+    desk: ID3D11Texture2D,
+    /// Même image avec le curseur.
+    comp: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    vp: ID3D11VideoProcessor,
+    desk_in: ID3D11VideoProcessorInputView,
+    comp_in: ID3D11VideoProcessorInputView,
+    outs: Vec<ID3D11VideoProcessorOutputView>,
+}
+
+struct Gpu {
+    dev: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+    vdev: ID3D11VideoDevice,
+    vctx: ID3D11VideoContext1,
+}
+
+impl Gpu {
+    fn new(adapter: &IDXGIAdapter1) -> WResult<Self> {
+        let (mut dev, mut ctx) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )?;
+            let (dev, ctx): (ID3D11Device, ID3D11DeviceContext) = (dev.unwrap(), ctx.unwrap());
+            let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
+            // Nos copies, minuscules, passent avant le rendu du jeu : pas d'images perdues
+            // quand la carte est saturée.
+            let _ = dev.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7);
+            Ok(Self { vdev: dev.cast()?, vctx: ctx.cast()?, dev, ctx })
+        }
+    }
+
+    fn source(&self, w: u32, h: u32, out: (u32, u32), nv12: &[ID3D11Texture2D]) -> WResult<Source> {
+        let bgra = |bind| texture(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, None);
+        let rt = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        let (desk, comp) = (bgra(rt)?, bgra(rt)?);
+        unsafe {
+            let mut target = None;
+            self.dev.CreateRenderTargetView(&comp, None, Some(&mut target))?;
+            let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                InputWidth: w,
+                InputHeight: h,
+                OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                OutputWidth: out.0,
+                OutputHeight: out.1,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+            };
+            let en = self.vdev.CreateVideoProcessorEnumerator(&content)?;
+            let vp = self.vdev.CreateVideoProcessor(&en, 0)?;
+            let input = |t: &ID3D11Texture2D| -> WResult<ID3D11VideoProcessorInputView> {
+                let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                let mut v = None;
+                self.vdev.CreateVideoProcessorInputView(t, &en, &d, Some(&mut v))?;
+                Ok(v.unwrap())
+            };
+            let mut outs = Vec::new();
+            for t in nv12 {
+                let d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                let mut v = None;
+                self.vdev.CreateVideoProcessorOutputView(t, &en, &d, Some(&mut v))?;
+                outs.push(v.unwrap());
+            }
+            // Pas d'« amélioration » du pilote : l'image est restituée telle quelle.
+            self.vctx.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
+            self.vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
+            self.vctx.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+            self.vctx.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            // Proportions conservées si le jeu change la définition de l'écran.
+            let k = (out.0 as f64 / w as f64).min(out.1 as f64 / h as f64);
+            let (dw, dh) = (
+                ((w as f64 * k).round() as i32).min(out.0 as i32),
+                ((h as f64 * k).round() as i32).min(out.1 as i32),
+            );
+            let (dx, dy) = ((out.0 as i32 - dw) / 2, (out.1 as i32 - dh) / 2);
+            let dst = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
+            self.vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
+            Ok(Source {
+                w,
+                h,
+                desk_in: input(&desk)?,
+                comp_in: input(&comp)?,
+                target: target.unwrap(),
+                desk,
+                comp,
+                vp,
+                outs,
+            })
+        }
+    }
+
+    fn convert(&self, s: &Source, input: &ID3D11VideoProcessorInputView, out: usize) -> WResult<()> {
+        let stream = D3D11_VIDEO_PROCESSOR_STREAM {
+            Enable: true.into(),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(input.clone())),
+            ..Default::default()
+        };
+        let mut streams = [stream];
+        let r = unsafe { self.vctx.VideoProcessorBlt(&s.vp, &s.outs[out], 0, &streams) };
+        unsafe { std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface) };
+        r
+    }
+
+    fn view(&self, w: u32, h: u32, px: &[u8]) -> WResult<Option<ID3D11ShaderResourceView>> {
+        if px.chunks_exact(4).all(|p| p[3] == 0) {
+            return Ok(None);
+        }
+        let t = texture(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, Some(px))?;
+        let mut v = None;
+        unsafe { self.dev.CreateShaderResourceView(&t, None, Some(&mut v))? };
+        Ok(v)
+    }
+}
+
+struct Grabber {
+    output: IDXGIOutput1,
+    dup: Option<IDXGIOutputDuplication>,
+    retry_at: i64,
+    show_cursor: bool,
+    pos: (i32, i32),
+    visible: bool,
+    shape: Option<Shape>,
+    shape_buf: Vec<u8>,
+}
+
+impl Grabber {
+    /// Récupère la dernière image. Vrai si l'image finale a changé.
+    fn grab(&mut self, gpu: &Gpu, src: &mut Option<Source>, out: (u32, u32), nv12: &[ID3D11Texture2D]) -> Result<bool, Error> {
+        if self.dup.is_none() {
+            // Écran verrouillé, UAC ou changement de mode : la capture reviendra.
+            if now() < self.retry_at {
+                return Ok(false);
+            }
+            match unsafe { self.output.DuplicateOutput(&gpu.dev) } {
+                Ok(d) => self.dup = Some(d),
+                Err(e) => {
+                    unsafe { gpu.dev.GetDeviceRemovedReason() }?;
+                    self.retry_at = now() + 2_500_000;
+                    if e.code() == DXGI_ERROR_UNSUPPORTED || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                        return Err(format!("capture de l'écran refusée : {e}").into());
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        let dup = self.dup.clone().unwrap();
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut res = None;
+        if let Err(e) = unsafe { dup.AcquireNextFrame(0, &mut info, &mut res) } {
+            if e.code() != DXGI_ERROR_WAIT_TIMEOUT {
+                unsafe { gpu.dev.GetDeviceRemovedReason() }?;
+                self.dup = None;
+                self.retry_at = 0;
+            }
+            return Ok(false);
+        }
+        let r = self.take(gpu, &dup, &info, res, src, out, nv12);
+        let _ = unsafe { dup.ReleaseFrame() };
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &mut self,
+        gpu: &Gpu,
+        dup: &IDXGIOutputDuplication,
+        info: &DXGI_OUTDUPL_FRAME_INFO,
+        res: Option<IDXGIResource>,
+        src: &mut Option<Source>,
+        out: (u32, u32),
+        nv12: &[ID3D11Texture2D],
+    ) -> Result<bool, Error> {
+        let mut changed = false;
+        if let (true, Some(res)) = (info.LastPresentTime != 0 || src.is_none(), res) {
+            let tex: ID3D11Texture2D = res.cast()?;
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            unsafe { tex.GetDesc(&mut d) };
+            if src.as_ref().is_none_or(|s| (s.w, s.h) != (d.Width, d.Height)) {
+                *src = Some(gpu.source(d.Width, d.Height, out, nv12)?);
+            }
+            unsafe { gpu.ctx.CopyResource(&src.as_ref().unwrap().desk, &tex) };
+            changed = true;
+        }
+        if self.show_cursor && info.LastMouseUpdateTime != 0 {
+            let was = self.visible;
+            self.visible = info.PointerPosition.Visible.as_bool();
+            if self.visible {
+                let p = info.PointerPosition.Position;
+                changed |= !was || self.pos != (p.x, p.y);
+                self.pos = (p.x, p.y);
+            }
+            changed |= was != self.visible;
+        }
+        if self.show_cursor && info.PointerShapeBufferSize > 0 {
+            self.shape_buf.resize(info.PointerShapeBufferSize as usize, 0);
+            let mut need = 0;
+            let mut si = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+            unsafe {
+                dup.GetFramePointerShape(
+                    self.shape_buf.len() as u32,
+                    self.shape_buf.as_mut_ptr().cast(),
+                    &mut need,
+                    &mut si,
+                )?
+            };
+            let (w, h, normal, invert) = decode_shape(&si, &self.shape_buf);
+            self.shape = Some(Shape {
+                size: (w, h),
+                normal: gpu.view(w, h, &normal)?,
+                invert: gpu.view(w, h, &invert)?,
+            });
+            changed |= self.visible;
+        }
+        Ok(changed)
+    }
+}
+
+/// Définition de sortie : jamais agrandie, toujours paire.
+pub fn output_size(w: u32, h: u32, wanted: u32) -> (u32, u32) {
+    if wanted == 0 || wanted >= h {
+        return (w & !1, h & !1);
+    }
+    let ow = (w as u64 * wanted as u64 + h as u64 / 2) / h as u64;
+    (((ow + 1) as u32) & !1, wanted & !1)
+}
+
+pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
+    let mons = win::monitors()?;
+    let mon = mons
+        .iter()
+        .find(|m| m.name == cfg.monitor)
+        .or_else(|| mons.iter().find(|m| m.primary))
+        .or(mons.first())
+        .ok_or("aucun écran détecté")?;
+    let gpu = Gpu::new(&mon.adapter)?;
+    let out = output_size(mon.width, mon.height, cfg.height);
+    let mut enc = Encoder::new(
+        &gpu.dev,
+        &Params { width: out.0, height: out.1, fps: cfg.fps, codec: cfg.codec, bitrate_mbps: cfg.bitrate_mbps },
+    )?;
+    let mut nv12 = Vec::new();
+    for _ in 0..SURFACES {
+        let t = texture(&gpu.dev, out.0, out.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, None)?;
+        enc.register(&t)?;
+        nv12.push(t);
+    }
+    let _ = sh.video_info.set(super::VideoInfo { width: out.0, height: out.1, codec: enc.codec_config()? });
+    let painter = CursorPainter::new(&gpu.dev)?;
+    let mut grabber = Grabber {
+        output: mon.output.clone(),
+        dup: None,
+        retry_at: 0,
+        show_cursor: cfg.cursor,
+        pos: (0, 0),
+        visible: false,
+        shape: None,
+        shape_buf: Vec::new(),
+    };
+    let mut task = 0;
+    let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
+    let timer = Timer::new()?;
+    let fps = cfg.fps as i64;
+    let index = |t: i64| (t - sh.t0) * fps / 10_000_000;
+    let mut src = None;
+    let mut current = None;
+    let mut frame = index(now()) + 1;
+    while !sh.stop.load(Relaxed) {
+        timer.wait_until(sh.t0 + (frame * 10_000_000 + fps - 1) / fps);
+        let late = index(now()) - frame;
+        if late > fps * 5 {
+            return Err("reprise après une mise en veille ou un blocage".into());
+        }
+        // En retard, on saute des images plutôt que de décaler le son.
+        frame += late.max(0);
+        if grabber.grab(&gpu, &mut src, out, &nv12)? || current.is_none() {
+            if let (Some(s), Some(free)) = (&src, enc.free_surface()) {
+                let cursor = grabber.shape.as_ref().filter(|_| grabber.visible);
+                let input = if let Some(shape) = cursor {
+                    unsafe { gpu.ctx.CopyResource(&s.comp, &s.desk) };
+                    painter.draw(&gpu.ctx, s, shape, grabber.pos);
+                    &s.comp_in
+                } else {
+                    &s.desk_in
+                };
+                gpu.convert(s, input, free)?;
+                current = Some(free);
+            }
+        }
+        if let Some(c) = current {
+            enc.submit(c, frame)?;
+            enc.drain(|f, key, slices, data| {
+                bitstream::packet(cfg.codec, data, slices, |parts| {
+                    sh.video.lock().unwrap().push(f, key, parts)
+                })
+            })?;
+            sh.recording.store(true, Relaxed);
+        }
+        frame += 1;
+    }
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tailles_de_sortie() {
+        assert_eq!(output_size(1920, 1080, 0), (1920, 1080));
+        assert_eq!(output_size(1920, 1080, 720), (1280, 720));
+        assert_eq!(output_size(1920, 1080, 1440), (1920, 1080));
+        assert_eq!(output_size(3440, 1440, 1080), (2580, 1080));
+        assert_eq!(output_size(1366, 768, 0), (1366, 768));
+    }
+
+    #[test]
+    fn curseur_monochrome() {
+        // 8x1 : noir, blanc, transparent, inversé, puis transparents.
+        let i = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            Width: 8,
+            Height: 2,
+            Pitch: 1,
+            ..Default::default()
+        };
+        let (w, h, n, v) = decode_shape(&i, &[0b0011_1111, 0b0101_0000]);
+        assert_eq!((w, h), (8, 1));
+        assert_eq!(n[..12], [0, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 0]);
+        assert_eq!(v[8..16], [0, 0, 0, 0, 255, 255, 255, 255]);
+    }
+}

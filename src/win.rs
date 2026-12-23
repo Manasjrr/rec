@@ -1,0 +1,156 @@
+//! Petits services Windows partagés.
+use std::path::{Path, PathBuf};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Registry::*;
+use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+
+pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    s.as_ref().encode_wide().chain([0]).collect()
+}
+
+pub fn from_wide(w: &[u16]) -> String {
+    let n = w.iter().position(|c| *c == 0).unwrap_or(w.len());
+    String::from_utf16_lossy(&w[..n])
+}
+
+/// Horloge commune à l'image et au son, en unités de 100 ns (celle de WASAPI).
+pub fn now() -> i64 {
+    use std::sync::OnceLock;
+    static FREQ: OnceLock<i64> = OnceLock::new();
+    let f = *FREQ.get_or_init(|| {
+        let mut f = 0;
+        let _ = unsafe { QueryPerformanceFrequency(&mut f) };
+        f.max(1)
+    });
+    let mut c = 0;
+    let _ = unsafe { QueryPerformanceCounter(&mut c) };
+    (c as i128 * 10_000_000 / f as i128) as i64
+}
+
+pub fn free_space(dir: &Path) -> Option<u64> {
+    // Le dossier peut ne pas exister encore : remonte au premier parent présent.
+    let dir = dir.ancestors().find(|p| p.is_dir())?;
+    let mut n = 0;
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(dir).as_ptr()), Some(&mut n), None, None) }.ok()?;
+    Some(n)
+}
+
+/// `Vidéos\Clips`, ou le disque interne le plus libre si celui-ci manque de place.
+pub fn default_clips_dir() -> PathBuf {
+    const COMFORT: u64 = 50 << 30;
+    let videos = unsafe {
+        SHGetKnownFolderPath(&FOLDERID_Videos, KF_FLAG_DEFAULT, None).ok().and_then(|p: PWSTR| {
+            let s = p.to_string().ok();
+            CoTaskMemFree(Some(p.0 as _));
+            s
+        })
+    }
+    .map_or_else(|| PathBuf::from(r"C:\"), PathBuf::from);
+    if free_space(&videos).unwrap_or(0) < COMFORT {
+        let mask = unsafe { GetLogicalDrives() };
+        let best = (0..26u8)
+            .filter(|i| mask >> i & 1 == 1)
+            .map(|i| PathBuf::from(format!("{}:\\", (b'A' + i) as char)))
+            .filter(|p| unsafe { GetDriveTypeW(PCWSTR(wide(p).as_ptr())) } == 3) // DRIVE_FIXED
+            .max_by_key(|p| free_space(p).unwrap_or(0));
+        if let Some(d) = best.filter(|d| free_space(d) > free_space(&videos)) {
+            return d.join("Clips");
+        }
+    }
+    videos.join("Clips")
+}
+
+pub struct Monitor {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+    pub adapter: IDXGIAdapter1,
+    pub output: IDXGIOutput1,
+}
+
+pub fn monitors() -> windows::core::Result<Vec<Monitor>> {
+    use windows::core::Interface;
+    let mut v = Vec::new();
+    unsafe {
+        let f: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut a = 0;
+        while let Ok(adapter) = f.EnumAdapters1(a) {
+            a += 1;
+            let mut o = 0;
+            while let Ok(output) = adapter.EnumOutputs(o) {
+                o += 1;
+                let d = output.GetDesc()?;
+                let r = d.DesktopCoordinates;
+                v.push(Monitor {
+                    name: from_wide(&d.DeviceName),
+                    width: (r.right - r.left) as u32,
+                    height: (r.bottom - r.top) as u32,
+                    primary: r.left == 0 && r.top == 0,
+                    adapter: adapter.clone(),
+                    output: output.cast()?,
+                });
+            }
+        }
+    }
+    Ok(v)
+}
+
+const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+
+/// Ajoute ou retire l'agent du démarrage de la session.
+pub fn set_autostart(on: bool) -> windows::core::Result<()> {
+    unsafe {
+        if on {
+            let exe = std::env::current_exe().unwrap_or_default();
+            let cmd = wide(format!("\"{}\" --agent", exe.display()));
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN,
+                w!("rec"),
+                REG_SZ.0,
+                Some(cmd.as_ptr().cast()),
+                (cmd.len() * 2) as u32,
+            )
+            .ok()
+        } else {
+            match RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, w!("rec")) {
+                ERROR_FILE_NOT_FOUND => Ok(()),
+                e => e.ok(),
+            }
+        }
+    }
+}
+
+/// Journal minimal : événements et erreurs, jamais d'écriture en régime normal.
+pub fn log(msg: impl AsRef<str>) {
+    use std::io::Write;
+    let path = crate::config::home().join("rec.log");
+    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
+    let f = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(path);
+    if let Ok(mut f) = f {
+        let t = local_time();
+        let _ = writeln!(f, "{} {} {}", t.date(), t.clock(":"), msg.as_ref());
+    }
+}
+
+pub struct LocalTime(pub SYSTEMTIME);
+
+pub fn local_time() -> LocalTime {
+    LocalTime(unsafe { windows::Win32::System::SystemInformation::GetLocalTime() })
+}
+
+impl LocalTime {
+    pub fn date(&self) -> String {
+        format!("{:04}-{:02}-{:02}", self.0.wYear, self.0.wMonth, self.0.wDay)
+    }
+    pub fn clock(&self, sep: &str) -> String {
+        format!("{:02}{sep}{:02}{sep}{:02}", self.0.wHour, self.0.wMinute, self.0.wSecond)
+    }
+}
