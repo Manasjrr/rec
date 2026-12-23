@@ -3,6 +3,16 @@
 Enregistreur d'écran léger pour Windows : il garde les dernières minutes en mémoire
 et les sauvegarde en clip d'une simple combinaison de touches.
 
+![La bibliothèque de rec : le dernier clip en grand, les autres rangés par jeu et par jour](docs/images/clips.webp)
+
+## Pourquoi
+
+Je voulais des clips comme avec GeForce ou Medal, mais avec le moins de ressources
+possible. D'où Rust, et une image qui ne quitte pas la carte graphique : environ 3 % d'un
+cœur du processeur, mesuré hors jeu ([mesures](docs/ANALYSE.md)).
+
+## Ce qu'il fait
+
 - Image et son du PC, micro en option (mélangé ou sur une piste séparée)
 - Durée de 10 s à 20 min, raccourci au choix (Ctrl + F8 par défaut)
 - Définition, images par seconde, débit et format (H.264, HEVC, AV1) réglables
@@ -10,6 +20,8 @@ et les sauvegarde en clip d'une simple combinaison de touches.
 - Clips rangés par jeu puis par date, avec miniatures
 
 Il faut Windows 10 ou 11 et une carte NVIDIA (AV1 : RTX 40 ou plus récente).
+
+![Les réglages de rec : durée des clips et raccourci clavier](docs/images/reglages.webp)
 
 ## Utilisation
 
