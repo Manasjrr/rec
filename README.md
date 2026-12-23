@@ -41,6 +41,8 @@ cargo test
 | `src/ring.rs` | tampon circulaire |
 | `src/agent/clip.rs`, `src/mp4.rs` | sauvegarde sans réencodage |
 | `src/agent/game.rs` | détection du jeu |
-| `src/bin/rec-ui.rs` | interface |
+| `src/bin/rec-ui/main.rs` | fenêtre, barre du haut, mémoire et sauvegarde |
+| `src/bin/rec-ui/clips.rs`, `settings.rs` | bibliothèque et réglages |
+| `src/bin/rec-ui/look.rs` | couleurs, polices et commandes dessinées |
 
 Choix techniques et mesures : [docs/ANALYSE.md](docs/ANALYSE.md).

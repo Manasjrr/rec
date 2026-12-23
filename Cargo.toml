@@ -13,6 +13,7 @@ name = "rec"
 
 [[bin]]
 name = "rec-ui"
+path = "src/bin/rec-ui/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,628 @@
+//! Interface : bibliothèque de clips et réglages. Rien ne reste en mémoire une fois fermée.
+#![windows_subsystem = "windows"]
+mod clips;
+mod look;
+mod settings;
+
+use eframe::egui::{self, *};
+use look::*;
+use rec::agent::{output_size, tray, AUDIO_BITRATE};
+use rec::config::{Codec, Config, Hotkey, Mic};
+use rec::library::{self, Clip, Scanner};
+use rec::{ipc, win};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::time::{Duration, Instant};
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+
+enum Job {
+    Scan(PathBuf),
+    /// Grande image pour le clip mis en avant, petite pour les autres.
+    Thumb(PathBuf, bool),
+}
+enum Done {
+    Clips(Vec<Clip>),
+    Thumb(PathBuf, bool, Option<ColorImage>, Color32),
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Clips,
+    Settings,
+}
+
+struct Screen {
+    name: String,
+    width: u32,
+    height: u32,
+    at: (i32, i32),
+    primary: bool,
+}
+
+impl Screen {
+    fn area(&self) -> Rect {
+        Rect::from_min_size(pos2(self.at.0 as f32, self.at.1 as f32), vec2(self.width as f32, self.height as f32))
+    }
+}
+
+type Images = HashMap<PathBuf, Option<(TextureHandle, Color32)>>;
+
+struct Ui {
+    tab: Tab,
+    page: usize,
+    saved: Config,
+    draft: Config,
+    monitors: Vec<Screen>,
+    clips: Vec<Clip>,
+    loaded: bool,
+    game: Option<String>,
+    to_top: bool,
+    thumbs: Images,
+    posters: Images,
+    grain: TextureHandle,
+    jobs: Sender<Job>,
+    done: Receiver<Done>,
+    status: Option<ipc::Status>,
+    next_poll: Instant,
+    next_scan: Instant,
+    capture_key: Option<bool>,
+    message: Option<(String, Instant)>,
+}
+
+fn worker(ctx: Context, jobs: Receiver<Job>, out: Sender<Done>) {
+    library::com_init();
+    let mut scanner = Scanner::default();
+    for j in jobs {
+        let r = match j {
+            Job::Scan(p) => Done::Clips(scanner.scan(&p)),
+            Job::Thumb(p, big) => {
+                let t = library::thumbnail(&p, if big { 1280 } else { 480 });
+                let tint = t.as_ref().map_or(SOFT, |t| dominant(&t.1));
+                Done::Thumb(p, big, t.map(|(s, px)| ColorImage::from_rgba_unmultiplied(s, &px)), tint)
+            }
+        };
+        if out.send(r).is_err() {
+            return;
+        }
+        ctx.request_repaint();
+    }
+}
+
+/// Couleur qui ressort d'une image, ramenée à celle d'une étoile bien visible.
+fn dominant(px: &[u8]) -> Color32 {
+    let (mut sum, mut n) = ([0.0f32; 3], 0.0f32);
+    for p in px.chunks_exact(4).step_by(23) {
+        let c = [p[0] as f32, p[1] as f32, p[2] as f32];
+        let (hi, lo) = (c[0].max(c[1]).max(c[2]), c[0].min(c[1]).min(c[2]));
+        let w = (hi - lo) * (hi - lo) + 0.01;
+        (0..3).for_each(|i| sum[i] += c[i] * w);
+        n += w;
+    }
+    let c = sum.map(|v| v / n.max(0.01));
+    let hi = c[0].max(c[1]).max(c[2]).max(1.0);
+    let c = c.map(|v| (v / hi * 215.0 + 32.0) as u8);
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+fn size_text(b: u64) -> String {
+    if b >= 1 << 30 {
+        format!("{:.1} Go", b as f64 / (1u64 << 30) as f64).replace('.', ",")
+    } else {
+        format!("{} Mo", b.div_ceil(1 << 20))
+    }
+}
+
+fn duration_text(s: f64) -> String {
+    let s = s.round() as u64;
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+fn duration_long(s: u32) -> String {
+    match (s / 60, s % 60) {
+        (0, s) => format!("{s} s"),
+        (m, 0) => format!("{m} min"),
+        (m, s) => format!("{m} min {s:02} s"),
+    }
+}
+
+/// « 2 dernières minutes », « 45 dernières secondes ».
+fn last_words(s: u32) -> String {
+    match (s / 60, s % 60) {
+        (1, 0) => "60 dernières secondes".into(),
+        (m, 0) => format!("{m} dernières minutes"),
+        (0, s) => format!("{s} dernières secondes"),
+        _ => format!("{} dernières", duration_long(s)),
+    }
+}
+
+/// Numéro de jour, pour reconnaître « hier » sans bibliothèque de dates.
+fn day_number(d: &str) -> Option<i64> {
+    let mut p = d.split('-').map(|x| x.parse::<i64>());
+    let (y, m, d) = (p.next()?.ok()?, p.next()?.ok()?, p.next()?.ok()?);
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * m + 2) / 5 + d)
+}
+
+fn date_label(d: &str, today: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+        "novembre", "décembre",
+    ];
+    match day_number(today).zip(day_number(d)).map(|(a, b)| a - b) {
+        Some(0) => return "Aujourd'hui".into(),
+        Some(1) => return "Hier".into(),
+        _ => {}
+    }
+    let mut p = d.split('-');
+    let (y, m, day) = (p.next(), p.next(), p.next());
+    let month = m.and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1)));
+    match (y, month, day.and_then(|d| d.parse::<u32>().ok())) {
+        (Some(y), Some(m), Some(day)) => format!("{day}{} {m} {y}", if day == 1 { "er" } else { "" }),
+        _ => d.to_string(),
+    }
+}
+
+fn key_name(vk: u32) -> String {
+    if (0x70..=0x87).contains(&vk) {
+        return format!("F{}", vk - 0x6F);
+    }
+    let special = match vk {
+        0x13 => "Pause",
+        0x2C => "Impr. écran",
+        0x90 => "Verr. num",
+        _ => "",
+    };
+    if !special.is_empty() {
+        return special.into();
+    }
+    unsafe {
+        let sc = MapVirtualKeyW(vk, MAPVK_VK_TO_VSC);
+        let extended = matches!(vk, 0x21..=0x28 | 0x2D | 0x2E | 0x6F) as u32;
+        let mut b = [0u16; 64];
+        let n = GetKeyNameTextW((sc << 16 | extended << 24) as i32, &mut b);
+        if n > 0 { String::from_utf16_lossy(&b[..n as usize]) } else { format!("Touche {vk}") }
+    }
+}
+
+fn hotkey_text(h: Hotkey) -> String {
+    let mut s = String::new();
+    for (m, n) in [(MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Maj"), (MOD_WIN, "Win")] {
+        if h.mods & m.0 != 0 {
+            s += n;
+            s += " + ";
+        }
+    }
+    s + &key_name(h.vk)
+}
+
+/// Refuse les raccourcis qui empêcheraient d'écrire normalement.
+fn acceptable(h: Hotkey) -> bool {
+    let standalone = matches!(h.vk, 0x13 | 0x21..=0x24 | 0x2C | 0x2D | 0x60..=0x6F | 0x70..=0x87 | 0x91);
+    standalone || h.mods & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) != 0
+}
+
+fn pressed_key() -> (u32, Option<u32>) {
+    let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) } < 0;
+    let mut mods = 0;
+    for (vk, m) in [(0x11, MOD_CONTROL), (0x12, MOD_ALT), (0x10, MOD_SHIFT), (0x5B, MOD_WIN), (0x5C, MOD_WIN)] {
+        if down(vk) {
+            mods |= m.0;
+        }
+    }
+    let key = (0x08..0xFF)
+        .filter(|vk| !matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5))
+        .find(|vk| down(*vk));
+    (mods, key)
+}
+
+impl Ui {
+    fn new(cc: &eframe::CreationContext) -> Self {
+        install(&cc.egui_ctx);
+        let (jobs, jr) = channel();
+        let (dt, done) = channel();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || worker(ctx, jr, dt));
+        let cfg = Config::load();
+        let monitors = win::monitors()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|m| Screen { name: m.name, width: m.width, height: m.height, at: m.at, primary: m.primary })
+            .collect();
+        Self {
+            tab: if std::env::args().any(|a| a == "--settings") { Tab::Settings } else { Tab::Clips },
+            page: 0,
+            draft: cfg.clone(),
+            saved: cfg,
+            monitors,
+            clips: Vec::new(),
+            loaded: false,
+            game: None,
+            to_top: false,
+            thumbs: HashMap::new(),
+            posters: HashMap::new(),
+            grain: grain(&cc.egui_ctx),
+            jobs,
+            done,
+            status: None,
+            next_poll: Instant::now(),
+            next_scan: Instant::now(),
+            capture_key: None,
+            message: None,
+        }
+    }
+
+    fn say(&mut self, m: impl Into<String>) {
+        self.message = Some((m.into(), Instant::now()));
+    }
+
+    fn poll(&mut self, ctx: &Context) {
+        let t = Instant::now();
+        if t >= self.next_poll {
+            self.status = ipc::status();
+            self.next_poll = t + Duration::from_secs(1);
+        }
+        if t >= self.next_scan {
+            let _ = self.jobs.send(Job::Scan(self.saved.clips_dir.clone()));
+            self.next_scan = t + Duration::from_secs(3);
+        }
+        while let Ok(d) = self.done.try_recv() {
+            match d {
+                Done::Clips(c) => {
+                    self.loaded = true;
+                    self.thumbs.retain(|p, _| c.iter().any(|c| c.path == *p));
+                    // Une seule grande image suffit : celle qu'on regarde.
+                    self.clips = c;
+                    let top = self.shown().next().map(|c| c.path.clone());
+                    self.posters.retain(|p, _| Some(p) == top.as_ref());
+                }
+                Done::Thumb(p, big, img, tint) => {
+                    let tex = img.map(|i| (ctx.load_texture(p.to_string_lossy(), i, TextureOptions::LINEAR), tint));
+                    if big { &mut self.posters } else { &mut self.thumbs }.insert(p, tex);
+                }
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Barre du haut : elle remplace aussi le cadre de Windows.
+    fn header(&mut self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        let ctx = ui.ctx().clone();
+        let full = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let grab = ui.interact(r, Id::unique("titre"), Sense::click_and_drag());
+        if grab.double_clicked() {
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(!full));
+        } else if grab.drag_started_by(PointerButton::Primary) {
+            ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        }
+
+        let p = ui.painter();
+        let on = self.status.is_some_and(|s| s.recording);
+        let w = p.text(r.left_center() + vec2(26.0, -1.0), Align2::LEFT_CENTER, "rec", title(27.0), BONE);
+        let dot = pos2(w.right() + 8.0, r.center().y + 6.0);
+        if on {
+            glow(p, dot, 16.0, EMBER, 0.5);
+            p.circle_filled(dot, 4.0, EMBER);
+        } else {
+            p.circle_stroke(dot, 3.5, Stroke::new(1.2, SOFT));
+        }
+
+        let tabs = Rect::from_min_max(pos2(r.left() + SIDE + 26.0, r.top()), r.max);
+        ui.scope_builder(UiBuilder::new().max_rect(tabs).layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 26.0;
+            for (t, n) in [(Tab::Clips, "Clips"), (Tab::Settings, "Réglages")] {
+                if tab(ui, n, self.tab == t) {
+                    self.tab = t;
+                    self.capture_key = None;
+                }
+            }
+        });
+
+        // Fond discret : les boutons restent visibles sur une image claire.
+        let back = Rect::from_min_max(pos2(r.right() - 138.0, r.top()), pos2(r.right(), r.top() + 34.0));
+        ui.painter().rect_filled(back, CornerRadius { sw: 8, ..Default::default() }, Color32::from_black_alpha(120));
+        let mut x = r.right();
+        for (i, tip) in ["Fermer", "Agrandir", "Réduire"].into_iter().enumerate() {
+            let b = Rect::from_min_size(pos2(x - 46.0, r.top()), vec2(46.0, 34.0));
+            x -= 46.0;
+            let resp = ui.interact(b, Id::unique(tip), Sense::click());
+            let p = ui.painter();
+            if resp.hovered() {
+                p.rect_filled(b, 0.0, if i == 0 { Color32::from_rgb(196, 52, 40) } else { veil(26) });
+            }
+            let (c, s) = (b.center().round() + vec2(0.5, 0.5), Stroke::new(1.0, BONE));
+            match i {
+                0 => {
+                    p.line_segment([c + vec2(-5.0, -5.0), c + vec2(5.0, 5.0)], s);
+                    p.line_segment([c + vec2(-5.0, 5.0), c + vec2(5.0, -5.0)], s);
+                }
+                1 if full => {
+                    p.rect_stroke(Rect::from_center_size(c + vec2(-1.0, 1.0), Vec2::splat(8.0)), 0.0, s, StrokeKind::Middle);
+                    p.line(vec![c + vec2(-3.0, -5.0), c + vec2(5.0, -5.0), c + vec2(5.0, 3.0)], s);
+                }
+                1 => {
+                    p.rect_stroke(Rect::from_center_size(c, Vec2::splat(10.0)), 0.0, s, StrokeKind::Middle);
+                }
+                _ => {
+                    p.hline(c.x - 5.0..=c.x + 5.0, c.y, s);
+                }
+            }
+            if resp.clicked() {
+                ctx.send_viewport_cmd(match i {
+                    0 => ViewportCommand::Close,
+                    1 => ViewportCommand::Maximized(!full),
+                    _ => ViewportCommand::Minimized(true),
+                });
+            }
+        }
+    }
+
+    /// Barre du bas : ce que rec a en mémoire, et le bouton pour le garder.
+    fn footer(&mut self, ui: &mut egui::Ui) {
+        let r = ui.max_rect();
+        let p = ui.painter();
+        p.rect_filled(r, 0.0, Color32::from_rgb(12, 10, 17));
+        p.hline(r.x_range(), r.top(), Stroke::new(1.0, veil(24)));
+        let inner = Rect::from_min_max(r.min + vec2(26.0, 0.0), r.max - vec2(30.0, 0.0));
+        let layout = |l| UiBuilder::new().max_rect(inner).layout(l);
+
+        if self.tab == Tab::Settings && self.draft != self.saved {
+            let restart = !self.draft.same_capture(&self.saved);
+            let t = if restart { "En appliquant, la mémoire repart de zéro." } else { "Des changements attendent." };
+            p.text(inner.left_center(), Align2::LEFT_CENTER, t, text(16.0), if restart { GOLD } else { SOFT });
+            ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
+                if button(ui, "Appliquer", Kind::Gold, true).clicked() {
+                    self.apply();
+                }
+                if button(ui, "Annuler", Kind::Quiet, true).clicked() {
+                    self.draft = self.saved.clone();
+                }
+            });
+            return;
+        }
+
+        let (live, paused) = self.status.map_or((false, false), |s| (s.recording, s.paused));
+        let head = match self.status {
+            None => "À l'arrêt",
+            Some(_) if paused => "En pause",
+            Some(_) if live => "Enregistre",
+            Some(_) => "Démarre…",
+        };
+        ui.scope_builder(layout(Layout::left_to_right(Align::Center)), |ui| {
+            ui.spacing_mut().item_spacing.x = 14.0;
+            let stopped = self.status.is_none();
+            let b = round(ui, 40.0, |p, c, col| {
+                if stopped || paused {
+                    play(p, c + vec2(1.0, 0.0), 11.0, col);
+                } else {
+                    for dx in [-3.5, 3.5] {
+                        p.rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(3.0, 12.0)), 0.5, col);
+                    }
+                }
+            });
+            let tip = if stopped { "Démarrer" } else if paused { "Reprendre" } else { "Mettre en pause" };
+            if b.on_hover_text(tip).clicked() {
+                if stopped {
+                    let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec.exe");
+                    if std::process::Command::new(exe).arg("--agent").spawn().is_err() {
+                        self.say("rec.exe est introuvable à côté de rec-ui.exe");
+                    }
+                } else {
+                    ipc::send(ipc::TOGGLE_PAUSE);
+                }
+                self.next_poll = Instant::now() + Duration::from_millis(150);
+            }
+            ui.label(RichText::new(head).font(medium(16.0)));
+        });
+
+        let mut right = inner.right();
+        ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
+            let b = button(ui, "Sauvegarder un clip", Kind::Gold, live);
+            right = b.rect.left();
+            if b.clicked() {
+                ipc::send(ipc::SAVE);
+                self.next_scan = Instant::now() + Duration::from_millis(900);
+            }
+        });
+        if live {
+            let keys = hotkey_text(self.saved.hotkey);
+            let p = ui.painter();
+            let ghost = keycaps(&p.with_clip_rect(Rect::NOTHING), Pos2::ZERO, &keys, 12.5, SOFT);
+            right -= ghost.width() + 16.0;
+            keycaps(p, pos2(right, inner.center().y), &keys, 12.5, SOFT);
+        }
+
+        let (a, b) = (r.left() + SIDE + 26.0, right - 34.0);
+        if b - a < 90.0 {
+            return;
+        }
+        let track = Rect::from_min_max(pos2(a, r.top() + 14.0), pos2(b, r.top() + 44.0));
+        let held = self.status.map_or(0, |s| s.buffered_s).min(self.saved.duration_s);
+        let p = ui.painter();
+        memory_thread(p, track, held as f32 / self.saved.duration_s as f32, paused, live);
+        let (t, col) = match &self.message {
+            Some((m, _)) => (m.clone(), GOLD),
+            None if live && held >= self.saved.duration_s => (format!("Les {} sont en mémoire", last_words(self.saved.duration_s)), BONE),
+            None if live => (format!("{} en mémoire sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
+            None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),
+            None if self.status.is_none() => ("Appuie sur lecture pour démarrer l'enregistrement".into(), SOFT),
+            None => (String::new(), SOFT),
+        };
+        line(p, pos2(track.center().x, r.bottom() - 25.0), Align2::CENTER_CENTER, &t, text(14.5), col, track.width());
+    }
+
+    fn capture_hotkey(&mut self, ctx: &Context) {
+        let Some(armed) = self.capture_key else { return };
+        ctx.request_repaint_after(Duration::from_millis(16));
+        if !ctx.input(|i| i.focused) {
+            self.capture_key = None;
+            return;
+        }
+        let (mods, key) = pressed_key();
+        if !armed {
+            // Attend que les touches déjà enfoncées soient relâchées.
+            if key.is_none() {
+                self.capture_key = Some(true);
+            }
+            return;
+        }
+        match key {
+            Some(0x1B) => self.capture_key = None,
+            Some(vk) => {
+                let h = Hotkey { mods, vk };
+                if acceptable(h) {
+                    self.draft.hotkey = h;
+                } else {
+                    self.say("Ajoute Ctrl ou Alt à cette touche, sinon tu ne pourras plus l'écrire");
+                }
+                self.capture_key = None;
+            }
+            None => {}
+        }
+    }
+
+    fn apply(&mut self) {
+        self.draft.sanitize();
+        match self.draft.save() {
+            Ok(()) => {
+                self.saved = self.draft.clone();
+                self.next_scan = Instant::now();
+                self.next_poll = Instant::now() + Duration::from_millis(400);
+                let live = ipc::send(ipc::RELOAD);
+                self.say(if live { "Réglages appliqués" } else { "Réglages enregistrés" });
+            }
+            Err(e) => self.say(format!("Réglages non enregistrés : {e}")),
+        }
+    }
+}
+
+/// Sans cadre Windows, les bords se tirent d'ici.
+fn edges(ctx: &Context) {
+    use viewport::ResizeDirection as D;
+    let (at, down, full) = ctx.input(|i| (i.pointer.latest_pos(), i.pointer.primary_pressed(), i.viewport().maximized.unwrap_or(false)));
+    let (Some(at), false) = (at, full) else { return };
+    let (r, e) = (ctx.content_rect(), 5.0);
+    let (l, rt, t, b) = (at.x < r.left() + e, at.x > r.right() - e, at.y < r.top() + e, at.y > r.bottom() - e);
+    let (d, c) = match (l, rt, t, b) {
+        (true, _, true, _) => (D::NorthWest, CursorIcon::ResizeNwSe),
+        (_, true, _, true) => (D::SouthEast, CursorIcon::ResizeNwSe),
+        (_, true, true, _) => (D::NorthEast, CursorIcon::ResizeNeSw),
+        (true, _, _, true) => (D::SouthWest, CursorIcon::ResizeNeSw),
+        (true, ..) => (D::West, CursorIcon::ResizeHorizontal),
+        (_, true, ..) => (D::East, CursorIcon::ResizeHorizontal),
+        (_, _, true, _) => (D::North, CursorIcon::ResizeVertical),
+        (.., true) => (D::South, CursorIcon::ResizeVertical),
+        _ => return,
+    };
+    ctx.set_cursor_icon(c);
+    if down {
+        ctx.send_viewport_cmd(ViewportCommand::BeginResize(d));
+    }
+}
+
+/// Largeur de la colonne de gauche.
+const SIDE: f32 = 236.0;
+/// Hauteur de la barre du haut.
+const HEAD: f32 = 60.0;
+
+impl eframe::App for Ui {
+    /// Développement seulement : rejoue `REC_GESTES`, par exemple
+    /// `c 358 32;r -3;m 400 500` (clic, molette, survol), pour vérifier les écrans.
+    #[cfg(debug_assertions)]
+    fn raw_input_hook(&mut self, ctx: &Context, input: &mut RawInput) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static STEP: AtomicUsize = AtomicUsize::new(0);
+        let Ok(all) = std::env::var("REC_GESTES") else { return };
+        ctx.request_repaint();
+        let n = STEP.load(Ordering::Relaxed);
+        if input.time.unwrap_or(0.0) < 1.2 + 0.2 * n as f64 {
+            return;
+        }
+        STEP.store(n + 1, Ordering::Relaxed);
+        // Trois temps par geste : viser, appuyer, relâcher.
+        let Some(g) = all.split(';').nth(n / 3) else { return };
+        let v: Vec<f32> = g.split(' ').skip(1).filter_map(|x| x.parse().ok()).collect();
+        let button = |pressed| Event::PointerButton { pos: pos2(v[0], v[1]), button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        match (g.as_bytes().first(), n % 3) {
+            (Some(b'c' | b'm'), 0) => input.events.push(Event::PointerMoved(pos2(v[0], v[1]))),
+            (Some(b'c'), 1) => input.events.push(button(true)),
+            (Some(b'c'), 2) => input.events.push(button(false)),
+            (Some(b'r'), 1) => input.events.push(Event::MouseWheel {
+                unit: MouseWheelUnit::Line,
+                delta: vec2(0.0, v[0]),
+                source: MouseWheelSource::Wheel,
+                phase: TouchPhase::Move,
+                modifiers: Modifiers::NONE,
+            }),
+            _ => {}
+        }
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll(&ctx);
+        self.capture_hotkey(&ctx);
+        if self.message.as_ref().is_some_and(|m| m.1.elapsed() > Duration::from_secs(4)) {
+            self.message = None;
+        }
+        // Le ciel prend doucement la couleur du jeu regardé.
+        let goal = if self.tab == Tab::Clips { self.shown().next().map(|c| self.tint_of(c)) } else { None }.unwrap_or(Color32::from_rgb(112, 92, 190));
+        let [r, g, b, _] = goal.to_array();
+        let ease = |n: &str, v: u8| ctx.animate_value_with_time(Id::unique(n), v as f32, 0.5) as u8;
+        let tint = Color32::from_rgb(ease("ciel r", r), ease("ciel g", g), ease("ciel b", b));
+        sky(ui.painter(), ctx.content_rect(), tint, &self.grain);
+
+        let head = Panel::top("entete").frame(Frame::NONE).exact_size(HEAD).show_separator_line(false).show(ui, |ui| ui.max_rect()).inner;
+        Panel::bottom("memoire").frame(Frame::NONE).exact_size(82.0).show_separator_line(false).show(ui, |ui| self.footer(ui));
+        Panel::left("colonne").frame(Frame::NONE).resizable(false).exact_size(SIDE).show_separator_line(false).show(ui, |ui| match self.tab {
+            Tab::Clips => self.games(ui),
+            Tab::Settings => self.pages(ui),
+        });
+        CentralPanel::default().frame(Frame::NONE).show(ui, |ui| match self.tab {
+            Tab::Clips => self.library(ui),
+            Tab::Settings => self.settings(ui),
+        });
+        // Après l'image, qui passe dessous.
+        ui.scope_builder(UiBuilder::new().max_rect(head), |ui| self.header(ui));
+        if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
+            ui.painter().rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, veil(40)), StrokeKind::Inside);
+        }
+        edges(&ctx);
+    }
+}
+
+fn main() -> eframe::Result {
+    library::com_init();
+    let icon = IconData { rgba: tray::icon_rgba(64, false), width: 64, height: 64 };
+    let viewport = ViewportBuilder::default()
+        .with_title("rec")
+        .with_icon(icon)
+        .with_decorations(false)
+        .with_inner_size([1180.0, 780.0])
+        .with_min_inner_size([860.0, 560.0]);
+    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
+    eframe::run_native("rec", options, Box::new(|cc| Ok(Box::new(Ui::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates_en_clair() {
+        assert_eq!(date_label("2026-12-23", "2026-12-23"), "Aujourd'hui");
+        assert_eq!(date_label("2026-12-31", "2027-01-01"), "Hier");
+        assert_eq!(date_label("2028-02-29", "2028-03-01"), "Hier");
+        assert_eq!(date_label("2026-05-01", "2026-12-23"), "1er mai 2026");
+        assert_eq!(date_label("n'importe quoi", "2026-12-23"), "n'importe quoi");
+    }
+
+    #[test]
+    fn raccourcis_surs() {
+        assert!(acceptable(Hotkey { mods: 0, vk: 0x77 }));
+        assert!(!acceptable(Hotkey { mods: MOD_SHIFT.0, vk: 0x41 }));
+        assert!(acceptable(Hotkey { mods: MOD_CONTROL.0, vk: 0x41 }));
+        assert_eq!(hotkey_text(Hotkey { mods: MOD_CONTROL.0, vk: 0x77 }), "Ctrl + F8");
+    }
+}

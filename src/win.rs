@@ -70,6 +70,8 @@ pub struct Monitor {
     pub name: String,
     pub width: u32,
     pub height: u32,
+    /// Position sur le bureau.
+    pub at: (i32, i32),
     pub primary: bool,
     pub adapter: IDXGIAdapter1,
     pub output: IDXGIOutput1,
@@ -92,6 +94,7 @@ pub fn monitors() -> windows::core::Result<Vec<Monitor>> {
                     name: from_wide(&d.DeviceName),
                     width: (r.right - r.left) as u32,
                     height: (r.bottom - r.top) as u32,
+                    at: (r.left, r.top),
                     primary: r.left == 0 && r.top == 0,
                     adapter: adapter.clone(),
                     output: output.cast()?,

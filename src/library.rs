@@ -86,12 +86,12 @@ pub fn com_init() {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
 }
 
-/// Miniature fournie par Windows, en RGBA.
-pub fn thumbnail(path: &Path) -> Option<([usize; 2], Vec<u8>)> {
+/// Miniature 16:9 fournie par Windows, en RGBA, large d'au moins `width` si possible.
+pub fn thumbnail(path: &Path, width: i32) -> Option<([usize; 2], Vec<u8>)> {
     unsafe {
         let item: IShellItemImageFactory =
             SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
-        let bmp = item.GetImage(SIZE { cx: 480, cy: 270 }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).ok()?;
+        let bmp = item.GetImage(SIZE { cx: width, cy: width * 9 / 16 }, SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK).ok()?;
         let mut b = BITMAP::default();
         GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some((&raw mut b).cast()));
         let (w, h) = (b.bmWidth, b.bmHeight.abs());
