@@ -6,7 +6,7 @@ mod settings;
 
 use eframe::egui::{self, *};
 use look::*;
-use rec::agent::{output_size, tray, MicMeter, AUDIO_BITRATE};
+use rec::agent::{output_size, MicMeter, AUDIO_BITRATE};
 use rec::config::{Codec, Config, Hotkey, Mic};
 use rec::library::{self, Clip, Scanner};
 use rec::{ipc, win};
@@ -626,7 +626,7 @@ impl eframe::App for Ui {
 
 fn main() -> eframe::Result {
     library::com_init();
-    let icon = IconData { rgba: tray::icon_rgba(64, false), width: 64, height: 64 };
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icones/fenetre.png")).unwrap_or_default();
     let viewport = ViewportBuilder::default()
         .with_title("rec")
         .with_icon(icon)

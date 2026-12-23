@@ -2,44 +2,29 @@
 use crate::ipc;
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 1;
 
-/// Dessine l'icône : anneau blanc et point rouge (gris en pause).
-pub fn icon_rgba(size: u32, paused: bool) -> Vec<u8> {
-    let c = size as f32 / 2.0;
-    let mut px = Vec::with_capacity((size * size * 4) as usize);
-    for y in 0..size {
-        for x in 0..size {
-            let d = ((x as f32 + 0.5 - c).powi(2) + (y as f32 + 0.5 - c).powi(2)).sqrt() / c;
-            let edge = |r: f32| ((r - d) * c + 0.5).clamp(0.0, 1.0);
-            let (ring, dot) = (edge(0.98) - edge(0.80), edge(0.58));
-            let col = if paused { [150.0, 150.0, 150.0] } else { [240.0, 60.0, 60.0] };
-            let a = ring + dot;
-            for v in col {
-                px.push(if a > 0.0 { ((ring * 245.0 + dot * v) / a) as u8 } else { 0 });
-            }
-            px.push((a.min(1.0) * 255.0) as u8);
-        }
-    }
-    px
+const ICON: &[u8] = include_bytes!("../../assets/icones/barre.ico");
+const ICON_PAUSED: &[u8] = include_bytes!("../../assets/icones/barre-pause.ico");
+
+/// Image du fichier `.ico` prévue pour `size` pixels, ou la suivante plus grande.
+fn pick(ico: &[u8], size: u32) -> Option<&[u8]> {
+    let n = u16::from_le_bytes(ico.get(4..6)?.try_into().ok()?) as usize;
+    let entries = ico.get(6..6 + n * 16)?.chunks_exact(16);
+    let e = entries.clone().find(|e| e[0] as u32 >= size).or(entries.last())?;
+    let u = |i: usize| u32::from_le_bytes([e[i], e[i + 1], e[i + 2], e[i + 3]]) as usize;
+    ico.get(u(12)..u(12) + u(8))
 }
 
 fn icon(paused: bool) -> HICON {
-    let n = 32;
-    let mut px = icon_rgba(n, paused);
-    px.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
     unsafe {
-        let color = CreateBitmap(n as i32, n as i32, 1, 32, Some(px.as_ptr().cast()));
-        let mask = CreateBitmap(n as i32, n as i32, 1, 1, Some([0u8; 128].as_ptr().cast()));
-        let i = ICONINFO { fIcon: true.into(), hbmMask: mask, hbmColor: color, ..Default::default() };
-        let h = CreateIconIndirect(&i).unwrap_or_default();
-        let _ = DeleteObject(color.into());
-        let _ = DeleteObject(mask.into());
-        h
+        let n = GetSystemMetrics(SM_CXSMICON);
+        pick(if paused { ICON_PAUSED } else { ICON }, n as u32)
+            .and_then(|b| CreateIconFromResourceEx(b, true, 0x0003_0000, n, n, LR_DEFAULTCOLOR).ok())
+            .unwrap_or_default()
     }
 }
 
@@ -99,6 +84,26 @@ pub fn menu(h: HWND, paused: bool) {
             _ => {
                 let _ = PostMessageW(Some(h), ipc::WM_CMD, WPARAM(id), LPARAM(0));
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn icones_lisibles() {
+        for ico in [ICON, ICON_PAUSED] {
+            for (asked, got) in [(16, 16), (18, 20), (32, 32), (64, 32)] {
+                // Largeur inscrite dans l'en-tête de l'image choisie.
+                assert_eq!(pick(ico, asked).unwrap()[4], got);
+            }
+        }
+        for paused in [false, true] {
+            let h = icon(paused);
+            assert!(!h.is_invalid());
+            let _ = unsafe { DestroyIcon(h) };
         }
     }
 }
