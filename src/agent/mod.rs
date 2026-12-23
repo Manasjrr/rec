@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-pub use audio::BITRATE as AUDIO_BITRATE;
+pub use audio::{MicMeter, BITRATE as AUDIO_BITRATE};
 pub use video::output_size;
 
 pub struct VideoInfo {

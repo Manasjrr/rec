@@ -2,6 +2,8 @@
 use crate::look::*;
 use crate::*;
 
+/// Numéro de la page Son.
+pub const SOUND: usize = 2;
 const PAGES: [&str; 4] = ["Clip", "Image", "Son", "Application"];
 
 fn head(ui: &mut egui::Ui, s: &str) {
@@ -44,7 +46,7 @@ impl Ui {
                 match self.page {
                     0 => self.page_clip(ui),
                     1 => self.page_image(ui),
-                    2 => self.page_sound(ui),
+                    SOUND => self.page_sound(ui),
                     _ => self.page_app(ui),
                 }
             });
@@ -172,12 +174,10 @@ impl Ui {
     }
 
     fn page_sound(&mut self, ui: &mut egui::Ui) {
-        let d = &mut self.draft;
-        ui.add_space(14.0);
-        switch(ui, &mut d.desktop_audio, "Son du PC", "Le jeu, Discord, la musique : tout ce que tu entends.");
-        switch(ui, &mut d.sound, "Son de confirmation", "Une note quand un clip est bien gardé.");
-
+        ui.add_space(-12.0);
         head(ui, "Micro");
+        self.listen(ui);
+        let d = &mut self.draft;
         ui.horizontal(|ui| {
             for (m, n) in [(Mic::Off, "Coupé"), (Mic::Mixed, "Mélangé au jeu"), (Mic::Separate, "Sur sa propre piste")] {
                 if choice(ui, n, d.mic == m) {
@@ -186,11 +186,55 @@ impl Ui {
             }
         });
         let t = match d.mic {
-            Mic::Off => "Ta voix n'est pas enregistrée.",
+            Mic::Off => "Ta voix n'est pas dans les clips.",
             Mic::Mixed => "Ta voix et le jeu ensemble : le clip se partage tel quel.",
             Mic::Separate => "Pratique au montage. La plupart des lecteurs ne jouent que la première piste, sans ta voix.",
         };
-        note(ui, t, SOFT);
+        note(ui, t, if d.mic == Mic::Off { GOLD } else { SOFT });
+
+        ui.add_space(22.0);
+        switch(ui, &mut d.desktop_audio, "Son du PC", "Le jeu, Discord, la musique : tout ce que tu entends.");
+        switch(ui, &mut d.sound, "Son de confirmation", "Une note quand un clip est bien gardé.");
+    }
+
+    /// Le micro trouvé et son niveau en direct, pour voir qu'il capte.
+    fn listen(&mut self, ui: &mut egui::Ui) {
+        let e = &mut self.ear;
+        let t = Instant::now();
+        if e.mic.is_none() && e.retry.is_none_or(|r| t >= r) {
+            e.mic = MicMeter::open().ok();
+            e.retry = Some(t + Duration::from_secs(2));
+            e.heard = Some(t);
+        }
+        match e.mic.as_mut().map(|m| m.peak()) {
+            Some(Ok(p)) => {
+                // De -60 dB à 0 dB ; monte d'un coup, redescend doucement.
+                let now = (1.0 + p.max(1e-6).log10() / 3.0).clamp(0.0, 1.0);
+                e.level = now.max(e.level - ui.input(|i| i.stable_dt).min(0.1) * 0.9);
+                if p > 0.0003 {
+                    e.heard = Some(t);
+                }
+            }
+            Some(Err(_)) => e.mic = None,
+            None => e.level = 0.0,
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(if e.mic.is_some() { 40 } else { 500 }));
+
+        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(600.0), 62.0), Sense::hover());
+        let p = ui.painter();
+        let Some(mic) = &e.mic else {
+            line(p, r.left_top() + vec2(0.0, 4.0), Align2::LEFT_TOP, "Aucun micro trouvé", medium(16.5), EMBER, r.width());
+            line(p, r.left_top() + vec2(0.0, 28.0), Align2::LEFT_TOP, "Branche-le, ou choisis-le par défaut dans les réglages de son de Windows.", text(14.5), SOFT, r.width());
+            return;
+        };
+        line(p, r.left_top() + vec2(0.0, 2.0), Align2::LEFT_TOP, &mic.name, medium(16.5), BONE, r.width());
+        let y = r.top() + 34.0;
+        let bar = Rect::from_min_max(pos2(r.left(), y - 2.0), pos2(r.left() + 320.0, y + 2.0));
+        p.rect_filled(bar, 2.0, veil(36));
+        p.rect_filled(Rect::from_min_size(bar.min, vec2(320.0 * e.level, 4.0)), 2.0, GOLD);
+        let mute = e.heard.is_some_and(|h| h.elapsed() > Duration::from_secs(4));
+        let t = if mute { "Rien reçu : vérifie qu'il n'est pas coupé sur le casque" } else { "Parle pour voir s'il t'entend" };
+        line(p, pos2(bar.right() + 16.0, y), Align2::LEFT_CENTER, t, text(14.5), if mute { EMBER } else { SOFT }, r.right() - bar.right() - 16.0 + 60.0);
     }
 
     fn page_app(&mut self, ui: &mut egui::Ui) {

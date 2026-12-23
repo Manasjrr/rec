@@ -6,7 +6,7 @@ mod settings;
 
 use eframe::egui::{self, *};
 use look::*;
-use rec::agent::{output_size, tray, AUDIO_BITRATE};
+use rec::agent::{output_size, tray, MicMeter, AUDIO_BITRATE};
 use rec::config::{Codec, Config, Hotkey, Mic};
 use rec::library::{self, Clip, Scanner};
 use rec::{ipc, win};
@@ -46,6 +46,15 @@ impl Screen {
     }
 }
 
+/// Micro écouté pendant que la page Son est ouverte, et seulement là.
+#[derive(Default)]
+struct Ear {
+    mic: Option<MicMeter>,
+    retry: Option<Instant>,
+    level: f32,
+    heard: Option<Instant>,
+}
+
 type Images = HashMap<PathBuf, Option<(TextureHandle, Color32)>>;
 
 struct Ui {
@@ -67,6 +76,7 @@ struct Ui {
     next_poll: Instant,
     next_scan: Instant,
     capture_key: Option<bool>,
+    ear: Ear,
     message: Option<(String, Instant)>,
 }
 
@@ -248,6 +258,7 @@ impl Ui {
             next_poll: Instant::now(),
             next_scan: Instant::now(),
             capture_key: None,
+            ear: Ear::default(),
             message: None,
         }
     }
@@ -413,7 +424,25 @@ impl Ui {
                 }
                 self.next_poll = Instant::now() + Duration::from_millis(150);
             }
-            ui.label(RichText::new(head).font(medium(16.0)));
+            // Sous l'état, ce que devient la voix ; un clic mène au réglage.
+            let (r, resp) = ui.allocate_exact_size(vec2(140.0, 44.0), if live { Sense::click() } else { Sense::hover() });
+            let p = ui.painter();
+            if live {
+                let voice = if self.saved.mic == Mic::Off { "Sans ton micro" } else { "Avec ton micro" };
+                p.text(r.left_center() - vec2(0.0, 10.0), Align2::LEFT_CENTER, head, medium(16.0), BONE);
+                let col = if resp.hovered() { BONE } else { SOFT };
+                p.text(r.left_center() + vec2(0.0, 11.0), Align2::LEFT_CENTER, voice, text(14.0), col);
+                if resp.has_focus() {
+                    p.rect_stroke(r, 4.0, Stroke::new(1.5, BONE), StrokeKind::Outside);
+                }
+                if resp.on_hover_cursor(CursorIcon::PointingHand).on_hover_text("Régler le micro").clicked() {
+                    self.tab = Tab::Settings;
+                    self.page = settings::SOUND;
+                    self.capture_key = None;
+                }
+            } else {
+                p.text(r.left_center(), Align2::LEFT_CENTER, head, medium(16.0), BONE);
+            }
         });
 
         let mut right = inner.right();
@@ -563,6 +592,9 @@ impl eframe::App for Ui {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.capture_hotkey(&ctx);
+        if self.tab != Tab::Settings || self.page != settings::SOUND || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.ear = Ear::default();
+        }
         if self.message.as_ref().is_some_and(|m| m.1.elapsed() > Duration::from_secs(4)) {
             self.message = None;
         }

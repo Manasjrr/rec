@@ -10,6 +10,7 @@ use std::mem::ManuallyDrop;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 use windows::core::Result as WResult;
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
@@ -110,17 +111,19 @@ impl Stream {
         }
     }
 
-    fn pump(&self, t0: i64, line: &mut Timeline) -> WResult<()> {
+    /// Vide les paquets en attente : heure de capture, nombre d'échantillons, contenu
+    /// (`None` pour du silence).
+    fn pump(&self, mut sink: impl FnMut(Option<i64>, i64, Option<&[f32]>)) -> WResult<()> {
         unsafe {
             while self.capture.GetNextPacketSize()? > 0 {
                 let (mut data, mut frames, mut flags, mut qpc) = (std::ptr::null_mut(), 0, 0, 0u64);
                 self.capture.GetBuffer(&mut data, &mut frames, &mut flags, None, Some(&mut qpc))?;
                 let flag = |f: _AUDCLNT_BUFFERFLAGS| flags & f.0 as u32 != 0;
-                let at = (!flag(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)).then(|| index(t0, qpc as i64));
+                let at = (!flag(AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)).then_some(qpc as i64);
                 let silent = flag(AUDCLNT_BUFFERFLAGS_SILENT) || data.is_null();
                 let s = (!silent)
                     .then(|| std::slice::from_raw_parts(data as *const f32, frames as usize * 2));
-                line.place(at, frames as i64, s);
+                sink(at, frames as i64, s);
                 self.capture.ReleaseBuffer(frames)?;
             }
         }
@@ -131,6 +134,36 @@ impl Stream {
 impl Drop for Stream {
     fn drop(&mut self) {
         let _ = unsafe { self.client.Stop() };
+    }
+}
+
+/// Écoute le micro par défaut pour l'interface : son nom et son niveau. Rien n'est gardé.
+pub struct MicMeter {
+    en: IMMDeviceEnumerator,
+    stream: Stream,
+    pub name: String,
+}
+
+impl MicMeter {
+    /// COM doit déjà être initialisé sur ce fil.
+    pub fn open() -> WResult<Self> {
+        unsafe {
+            let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let stream = Stream::open(&en, true)?;
+            let name = device(&en, true)?.0.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
+            Ok(Self { en, stream, name })
+        }
+    }
+
+    /// Plus forte valeur reçue depuis le dernier appel, de 0 à 1. Une erreur
+    /// signale un micro débranché ou remplacé.
+    pub fn peak(&mut self) -> WResult<f32> {
+        if device(&self.en, true)?.1 != self.stream.id {
+            return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
+        }
+        let mut peak = 0f32;
+        self.stream.pump(|_, _, s| peak = s.unwrap_or_default().iter().fold(peak, |m, v| v.abs().max(m)))?;
+        Ok(peak)
     }
 }
 
@@ -268,7 +301,9 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
             if let Some(st) = &s.stream {
                 // Suit le périphérique par défaut (casque branché, sortie changée…).
                 let moved = check && device(&en, s.mic).is_ok_and(|d| d.1 != st.id);
-                if st.pump(sh.t0, &mut s.line).is_err() || moved {
+                let line = &mut s.line;
+                let r = st.pump(|at, n, pcm| line.place(at.map(|t| index(sh.t0, t)), n, pcm));
+                if r.is_err() || moved {
                     s.stream = None;
                     s.retry_at = 1;
                 }
@@ -302,6 +337,19 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `cargo test micro -- --ignored --nocapture` : affiche le niveau reçu.
+    #[test]
+    #[ignore = "demande un vrai micro"]
+    fn niveau_du_micro() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let mut m = MicMeter::open().unwrap();
+        println!("{}", m.name);
+        for _ in 0..6 {
+            std::thread::sleep(Duration::from_millis(500));
+            println!("{:.5}", m.peak().unwrap());
+        }
+    }
 
     #[test]
     fn la_ligne_de_temps_reste_continue() {
