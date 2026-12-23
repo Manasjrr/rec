@@ -1,3 +1,28 @@
+# Compilation
 /target/
-*.mp4
+*.pdb
+*.exe
+*.dll
+
+# Fichiers créés par rec à côté du programme : réglages, journal, clips
+/config.json
+/config.json.tmp
 *.log
+/Clips/
+*.mp4
+
+# Secrets : rien de tel ici, mais jamais par erreur
+.env
+.env.*
+*.pem
+*.key
+
+# Windows et éditeurs
+Thumbs.db
+desktop.ini
+*.lnk
+.vscode/
+.idea/
+*.swp
+*.bak
+*.tmp
