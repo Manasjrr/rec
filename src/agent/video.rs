@@ -179,8 +179,8 @@ impl CursorPainter {
         }
     }
 
-    fn draw(&self, c: &ID3D11DeviceContext, src: &Source, shape: &Shape, pos: (i32, i32)) {
-        let (w, h) = (src.w as f32, src.h as f32);
+    fn draw(&self, c: &ID3D11DeviceContext, desk: &Desk, shape: &Shape, pos: (i32, i32)) {
+        let (w, h) = (desk.w as f32, desk.h as f32);
         let x = |v: f32| v / w * 2.0 - 1.0;
         let y = |v: f32| 1.0 - v / h * 2.0;
         let rect = [
@@ -192,7 +192,7 @@ impl CursorPainter {
         unsafe {
             c.UpdateSubresource(&self.cb, 0, None, rect.as_ptr().cast(), 0, 0);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
-            c.OMSetRenderTargets(Some(&[Some(src.target.clone())]), None);
+            c.OMSetRenderTargets(Some(&[Some(desk.target.clone())]), None);
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
             c.VSSetShader(&self.vs, None);
             c.VSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
@@ -210,18 +210,78 @@ impl CursorPainter {
     }
 }
 
-/// Tout ce qui dépend de la taille de l'écran source.
-struct Source {
+/// Partie visible du curseur, en pixels de l'écran. Rien s'il est entièrement dehors.
+fn visible_part(screen: (u32, u32), size: (u32, u32), pos: (i32, i32)) -> Option<D3D11_BOX> {
+    let clip = |p: i32, len: u32, max: u32| {
+        let end = (p as i64 + len as i64).clamp(0, max as i64) as u32;
+        ((p.max(0) as u32).min(end), end)
+    };
+    let (left, right) = clip(pos.0, size.0, screen.0);
+    let (top, bottom) = clip(pos.1, size.1, screen.1);
+    (left < right && top < bottom).then_some(D3D11_BOX { left, top, front: 0, right, bottom, back: 1 })
+}
+
+/// Dernière image du bureau. Le curseur est dessiné dessus ; les pixels qu'il cache sont
+/// gardés à part, ce qui évite de copier tout l'écran à chaque image.
+struct Desk {
     w: u32,
     h: u32,
-    /// Dernière image du bureau, sans curseur.
-    desk: ID3D11Texture2D,
-    /// Même image avec le curseur.
-    comp: ID3D11Texture2D,
+    tex: ID3D11Texture2D,
     target: ID3D11RenderTargetView,
+    /// Pixels cachés, et taille de cette texture.
+    under: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Zone recouverte par le curseur en ce moment.
+    covered: Option<D3D11_BOX>,
+}
+
+impl Desk {
+    fn new(dev: &ID3D11Device, w: u32, h: u32) -> WResult<Self> {
+        let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+        let tex = texture(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, None)?;
+        let mut target = None;
+        unsafe { dev.CreateRenderTargetView(&tex, None, Some(&mut target))? };
+        Ok(Self { w, h, tex, target: target.unwrap(), under: None, covered: None })
+    }
+
+    fn update(&mut self, c: &ID3D11DeviceContext, image: &ID3D11Texture2D) {
+        unsafe { c.CopyResource(&self.tex, image) };
+        self.covered = None;
+    }
+
+    /// Place le curseur, après avoir effacé le précédent.
+    fn set_cursor(
+        &mut self,
+        dev: &ID3D11Device,
+        c: &ID3D11DeviceContext,
+        painter: &CursorPainter,
+        cursor: Option<(&Shape, (i32, i32))>,
+    ) -> WResult<()> {
+        if let (Some(b), Some((under, ..))) = (self.covered.take(), &self.under) {
+            let from = D3D11_BOX { left: 0, top: 0, front: 0, right: b.right - b.left, bottom: b.bottom - b.top, back: 1 };
+            unsafe { c.CopySubresourceRegion(&self.tex, 0, b.left, b.top, 0, under, 0, Some(&from)) };
+        }
+        let Some((shape, pos)) = cursor else { return Ok(()) };
+        let Some(b) = visible_part((self.w, self.h), shape.size, pos) else { return Ok(()) };
+        let (w, h) = shape.size;
+        if self.under.as_ref().is_none_or(|u| u.1 < w || u.2 < h) {
+            let (w, h) = self.under.as_ref().map_or((w, h), |u| (u.1.max(w), u.2.max(h)));
+            let t = texture(dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, None)?;
+            self.under = Some((t, w, h));
+        }
+        if let Some((under, ..)) = &self.under {
+            unsafe { c.CopySubresourceRegion(under, 0, 0, 0, 0, &self.tex, 0, Some(&b)) };
+            painter.draw(c, self, shape, pos);
+            self.covered = Some(b);
+        }
+        Ok(())
+    }
+}
+
+/// Tout ce qui dépend de la taille de l'écran source.
+struct Source {
+    desk: Desk,
     vp: ID3D11VideoProcessor,
-    desk_in: ID3D11VideoProcessorInputView,
-    comp_in: ID3D11VideoProcessorInputView,
+    input: ID3D11VideoProcessorInputView,
     outs: Vec<ID3D11VideoProcessorOutputView>,
 }
 
@@ -240,7 +300,11 @@ impl Gpu {
                 adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                // Sans fils internes au pilote : nos quelques appels par image coûtent moins
+                // cher faits sur place que transmis à un autre fil.
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                    | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut dev),
@@ -257,12 +321,8 @@ impl Gpu {
     }
 
     fn source(&self, w: u32, h: u32, out: (u32, u32), nv12: &[ID3D11Texture2D]) -> WResult<Source> {
-        let bgra = |bind| texture(&self.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind, None);
-        let rt = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-        let (desk, comp) = (bgra(rt)?, bgra(rt)?);
+        let desk = Desk::new(&self.dev, w, h)?;
         unsafe {
-            let mut target = None;
-            self.dev.CreateRenderTargetView(&comp, None, Some(&mut target))?;
             let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
@@ -275,15 +335,12 @@ impl Gpu {
             };
             let en = self.vdev.CreateVideoProcessorEnumerator(&content)?;
             let vp = self.vdev.CreateVideoProcessor(&en, 0)?;
-            let input = |t: &ID3D11Texture2D| -> WResult<ID3D11VideoProcessorInputView> {
-                let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
-                };
-                let mut v = None;
-                self.vdev.CreateVideoProcessorInputView(t, &en, &d, Some(&mut v))?;
-                Ok(v.unwrap())
+            let d = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                ..Default::default()
             };
+            let mut input = None;
+            self.vdev.CreateVideoProcessorInputView(&desk.tex, &en, &d, Some(&mut input))?;
             let mut outs = Vec::new();
             for t in nv12 {
                 let d = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
@@ -308,24 +365,14 @@ impl Gpu {
             let (dx, dy) = ((out.0 as i32 - dw) / 2, (out.1 as i32 - dh) / 2);
             let dst = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
             self.vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
-            Ok(Source {
-                w,
-                h,
-                desk_in: input(&desk)?,
-                comp_in: input(&comp)?,
-                target: target.unwrap(),
-                desk,
-                comp,
-                vp,
-                outs,
-            })
+            Ok(Source { desk, vp, input: input.unwrap(), outs })
         }
     }
 
-    fn convert(&self, s: &Source, input: &ID3D11VideoProcessorInputView, out: usize) -> WResult<()> {
+    fn convert(&self, s: &Source, out: usize) -> WResult<()> {
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
-            pInputSurface: std::mem::ManuallyDrop::new(Some(input.clone())),
+            pInputSurface: std::mem::ManuallyDrop::new(Some(s.input.clone())),
             ..Default::default()
         };
         let mut streams = [stream];
@@ -408,10 +455,10 @@ impl Grabber {
             let tex: ID3D11Texture2D = res.cast()?;
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut d) };
-            if src.as_ref().is_none_or(|s| (s.w, s.h) != (d.Width, d.Height)) {
+            if src.as_ref().is_none_or(|s| (s.desk.w, s.desk.h) != (d.Width, d.Height)) {
                 *src = Some(gpu.source(d.Width, d.Height, out, nv12)?);
             }
-            unsafe { gpu.ctx.CopyResource(&src.as_ref().unwrap().desk, &tex) };
+            src.as_mut().unwrap().desk.update(&gpu.ctx, &tex);
             changed = true;
         }
         if self.show_cursor && info.LastMouseUpdateTime != 0 {
@@ -506,16 +553,10 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         // En retard, on saute des images plutôt que de décaler le son.
         frame += late.max(0);
         if grabber.grab(&gpu, &mut src, out, &nv12)? || current.is_none() {
-            if let (Some(s), Some(free)) = (&src, enc.free_surface()) {
-                let cursor = grabber.shape.as_ref().filter(|_| grabber.visible);
-                let input = if let Some(shape) = cursor {
-                    unsafe { gpu.ctx.CopyResource(&s.comp, &s.desk) };
-                    painter.draw(&gpu.ctx, s, shape, grabber.pos);
-                    &s.comp_in
-                } else {
-                    &s.desk_in
-                };
-                gpu.convert(s, input, free)?;
+            if let (Some(s), Some(free)) = (&mut src, enc.free_surface()) {
+                let cursor = grabber.shape.as_ref().filter(|_| grabber.visible).map(|c| (c, grabber.pos));
+                s.desk.set_cursor(&gpu.dev, &gpu.ctx, &painter, cursor)?;
+                gpu.convert(s, free)?;
                 current = Some(free);
             }
         }
@@ -545,6 +586,105 @@ mod tests {
         assert_eq!(output_size(1920, 1080, 1440), (1920, 1080));
         assert_eq!(output_size(3440, 1440, 1080), (2580, 1080));
         assert_eq!(output_size(1366, 768, 0), (1366, 768));
+    }
+
+    /// Lit une texture BGRA depuis la mémoire vidéo.
+    fn pixels(dev: &ID3D11Device, c: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Vec<u8> {
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            t.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut s = None;
+            dev.CreateTexture2D(&d, None, Some(&mut s)).unwrap();
+            let s = s.unwrap();
+            c.CopyResource(&s, t);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            c.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let row = |y| std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), d.Width as usize * 4);
+            let o = (0..d.Height as usize).flat_map(|y| row(y).to_vec()).collect();
+            c.Unmap(&s, 0);
+            o
+        }
+    }
+
+    /// Le curseur posé puis effacé donne, au pixel près, l'image obtenue en repartant à
+    /// chaque fois d'une copie complète du bureau. Rendu logiciel de Windows.
+    #[test]
+    fn curseur_sans_copie_du_bureau() {
+        let (mut dev, mut ctx) = (None, None);
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev),
+                None,
+                Some(&mut ctx),
+            )
+            .unwrap();
+        }
+        let (dev, c) = (dev.unwrap(), ctx.unwrap());
+        let (w, h) = (97u32, 61u32);
+        let noise = |n: u32, seed: u32| -> Vec<u8> {
+            (0..n).map(|i| ((i ^ seed).wrapping_mul(2_654_435_761) >> 23) as u8).collect()
+        };
+        let image = |seed| {
+            let px = noise(w * h * 4, seed);
+            texture(&dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, Some(&px)).unwrap()
+        };
+        let shape = |size: (u32, u32), seed| {
+            let layer = |seed| {
+                let px = noise(size.0 * size.1 * 4, seed);
+                let t = texture(&dev, size.0, size.1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, Some(&px)).unwrap();
+                let mut v = None;
+                unsafe { dev.CreateShaderResourceView(&t, None, Some(&mut v)).unwrap() };
+                v
+            };
+            Shape { size, normal: layer(seed), invert: layer(seed + 1) }
+        };
+        let painter = CursorPainter::new(&dev).unwrap();
+        let images = [image(1), image(2)];
+        let shapes = [shape((12, 19), 3), shape((32, 32), 5), shape((9, 40), 7)];
+        let mut desk = Desk::new(&dev, w, h).unwrap();
+        let mut drawn = 0;
+        // (nouvelle image, curseur) : bords, sorties d'écran, formes et curseur masqué.
+        let steps: [(Option<usize>, Option<(usize, (i32, i32))>); 14] = [
+            (Some(0), None),
+            (None, Some((0, (10, 10)))),
+            (None, Some((0, (13, 11)))),
+            (None, Some((1, (-5, -7)))),
+            (None, Some((1, (90, 50)))),
+            (None, Some((2, (40, 30)))),
+            (None, Some((0, (41, 33)))),
+            (None, Some((0, (200, 10)))),
+            (None, Some((0, (-12, 10)))),
+            (Some(1), Some((1, (20, 20)))),
+            (None, None),
+            (None, Some((2, (0, 0)))),
+            (Some(0), Some((2, (0, 0)))),
+            (None, None),
+        ];
+        let mut last = 0;
+        for (n, (new, cursor)) in steps.into_iter().enumerate() {
+            if let Some(i) = new {
+                desk.update(&c, &images[i]);
+                last = i;
+            }
+            let cursor = cursor.map(|(i, pos)| (&shapes[i], pos));
+            desk.set_cursor(&dev, &c, &painter, cursor).unwrap();
+            let mut full = Desk::new(&dev, w, h).unwrap();
+            full.update(&c, &images[last]);
+            if let Some((s, pos)) = cursor {
+                painter.draw(&c, &full, s, pos);
+            }
+            let got = pixels(&dev, &c, &desk.tex);
+            assert!(got == pixels(&dev, &c, &full.tex), "étape {n}");
+            drawn += (got != pixels(&dev, &c, &images[last])) as u32;
+        }
+        assert_eq!(drawn, 9, "le curseur doit être visible quand il touche l'écran");
     }
 
     #[test]

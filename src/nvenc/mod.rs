@@ -18,8 +18,9 @@ pub type Result<T> = std::result::Result<T, String>;
 /// Images confiées au GPU avant d'attendre la plus ancienne : le fil de capture ne
 /// bloque pas même si le jeu sature la carte.
 const IN_FLIGHT: usize = 3;
-/// Une surface de plus, toujours libre pour l'image suivante.
-pub const SURFACES: usize = IN_FLIGHT + 1;
+/// `drain` en laisse au plus `IN_FLIGHT - 1` en cours : il reste toujours une surface
+/// et un tampon de sortie libres pour l'image suivante.
+pub const SURFACES: usize = IN_FLIGHT;
 
 struct Surface {
     registered: *mut c_void,
@@ -47,6 +48,8 @@ pub struct Encoder {
     codec: Codec,
     size: (u32, u32),
     surfaces: Vec<Surface>,
+    /// Garde les textures en vie jusqu'à la fermeture de la session.
+    textures: Vec<ID3D11Texture2D>,
     free: Vec<*mut c_void>,
     pending: VecDeque<Pending>,
     submitted: u32,
@@ -82,6 +85,7 @@ impl Encoder {
                 codec: p.codec,
                 size: (p.width, p.height),
                 surfaces: Vec::new(),
+                textures: Vec::new(),
                 free: Vec::new(),
                 pending: VecDeque::new(),
                 submitted: 0,
@@ -234,6 +238,7 @@ impl Encoder {
             mapped: std::ptr::null_mut(),
             refs: 0,
         });
+        self.textures.push(tex.clone());
         Ok(())
     }
 
@@ -254,7 +259,7 @@ impl Encoder {
                 call!(self, nvEncMapInputResource, &mut m)?;
                 self.surfaces[surface].mapped = m.mappedResource;
             }
-            let bitstream = self.free.pop().ok_or("NVENC : file pleine")?;
+            let bitstream = *self.free.last().ok_or("NVENC : file pleine")?;
             let mut pic = NV_ENC_PIC_PARAMS {
                 version: NV_ENC_PIC_PARAMS_VER,
                 inputWidth: self.size.0,
@@ -269,6 +274,7 @@ impl Encoder {
                 ..Default::default()
             };
             call!(self, nvEncEncodePicture, &mut pic)?;
+            self.free.pop();
             self.submitted = self.submitted.wrapping_add(1);
             self.surfaces[surface].refs += 1;
             self.pending.push_back(Pending { surface, bitstream, frame });
@@ -281,6 +287,8 @@ impl Encoder {
     pub fn drain(&mut self, mut sink: impl FnMut(i64, bool, u32, &[u8])) -> Result<()> {
         while self.pending.len() >= IN_FLIGHT {
             let p = self.pending.pop_front().unwrap();
+            // Rendu tout de suite : détruit avec les autres même si la suite échoue.
+            self.free.push(p.bitstream);
             unsafe {
                 let mut l = NV_ENC_LOCK_BITSTREAM {
                     version: NV_ENC_LOCK_BITSTREAM_VER,
@@ -295,7 +303,6 @@ impl Encoder {
                 let key = l.pictureType == NV_ENC_PIC_TYPE::NV_ENC_PIC_TYPE_IDR;
                 sink(p.frame, key, l.numSlices, data);
                 call!(self, nvEncUnlockBitstream, p.bitstream)?;
-                self.free.push(p.bitstream);
                 let s = &mut self.surfaces[p.surface];
                 s.refs -= 1;
                 if s.refs == 0 {
@@ -368,5 +375,172 @@ impl Drop for Encoder {
                 f(self.enc);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use NVENCSTATUS::{NV_ENC_ERR_GENERIC, NV_ENC_SUCCESS};
+
+    /// Faux pilote : note les appels, sans carte graphique ni session réelle.
+    #[derive(Default)]
+    struct Fake {
+        mapped: Vec<usize>,
+        waiting: VecDeque<(usize, usize)>,
+        destroyed: Vec<usize>,
+        unregistered: usize,
+        closed: bool,
+        fail_encode: bool,
+        fail_lock: bool,
+    }
+    thread_local!(static FAKE: RefCell<Fake> = RefCell::default());
+    fn fake<T>(f: impl FnOnce(&mut Fake) -> T) -> T {
+        FAKE.with(|x| f(&mut x.borrow_mut()))
+    }
+    fn status(fail: bool) -> NVENCSTATUS {
+        if fail { NV_ENC_ERR_GENERIC } else { NV_ENC_SUCCESS }
+    }
+
+    unsafe extern "C" fn map(_: *mut c_void, m: *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS {
+        (*m).mappedResource = (*m).registeredResource;
+        fake(|f| f.mapped.push((*m).registeredResource as usize));
+        NV_ENC_SUCCESS
+    }
+    unsafe extern "C" fn unmap(_: *mut c_void, r: *mut c_void) -> NVENCSTATUS {
+        fake(|f| {
+            let i = f.mapped.iter().position(|m| *m == r as usize).expect("surface non déclarée");
+            f.mapped.remove(i);
+        });
+        NV_ENC_SUCCESS
+    }
+    unsafe extern "C" fn encode(_: *mut c_void, p: *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS {
+        fake(|f| {
+            if !f.fail_encode {
+                let out = (*p).outputBitstream as usize;
+                assert!(f.waiting.iter().all(|w| w.1 != out), "tampon de sortie déjà pris");
+                f.waiting.push_back(((*p).inputBuffer as usize, out));
+            }
+            status(f.fail_encode)
+        })
+    }
+    unsafe extern "C" fn lock(_: *mut c_void, l: *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS {
+        static DATA: [u8; 4] = [1, 2, 3, 4];
+        fake(|f| {
+            if !f.fail_lock {
+                let w = f.waiting.pop_front().unwrap();
+                assert_eq!(w.1, (*l).outputBitstream as usize, "images rendues dans le désordre");
+                (*l).bitstreamBufferPtr = DATA.as_ptr() as *mut c_void;
+                (*l).bitstreamSizeInBytes = 4;
+            }
+            status(f.fail_lock)
+        })
+    }
+    unsafe extern "C" fn unlock(_: *mut c_void, _: *mut c_void) -> NVENCSTATUS {
+        NV_ENC_SUCCESS
+    }
+    unsafe extern "C" fn destroy_buffer(_: *mut c_void, b: *mut c_void) -> NVENCSTATUS {
+        fake(|f| f.destroyed.push(b as usize));
+        NV_ENC_SUCCESS
+    }
+    unsafe extern "C" fn unregister(_: *mut c_void, _: *mut c_void) -> NVENCSTATUS {
+        fake(|f| f.unregistered += 1);
+        NV_ENC_SUCCESS
+    }
+    unsafe extern "C" fn close(_: *mut c_void) -> NVENCSTATUS {
+        fake(|f| f.closed = true);
+        NV_ENC_SUCCESS
+    }
+
+    /// Encodeur branché sur le faux pilote : surfaces 1, 2, 3… et tampons 101, 102, 103…
+    fn encoder(count: usize) -> Encoder {
+        FAKE.with(|f| *f.borrow_mut() = Fake::default());
+        let ptr = |n: usize| n as *mut c_void;
+        Encoder {
+            api: NV_ENCODE_API_FUNCTION_LIST {
+                nvEncMapInputResource: Some(map),
+                nvEncUnmapInputResource: Some(unmap),
+                nvEncEncodePicture: Some(encode),
+                nvEncLockBitstream: Some(lock),
+                nvEncUnlockBitstream: Some(unlock),
+                nvEncDestroyBitstreamBuffer: Some(destroy_buffer),
+                nvEncUnregisterResource: Some(unregister),
+                nvEncDestroyEncoder: Some(close),
+                ..Default::default()
+            },
+            enc: ptr(1),
+            codec: Codec::H264,
+            size: (1920, 1080),
+            surfaces: (1..=count)
+                .map(|n| Surface { registered: ptr(n), mapped: ptr(0), refs: 0 })
+                .collect(),
+            textures: Vec::new(),
+            free: (1..=count).map(|n| ptr(100 + n)).collect(),
+            pending: VecDeque::new(),
+            submitted: 0,
+        }
+    }
+
+    fn all_released(count: usize) {
+        fake(|f| {
+            f.destroyed.sort();
+            assert_eq!(f.destroyed, (101..=100 + count).collect::<Vec<_>>());
+            assert!(f.mapped.is_empty() && f.unregistered == count && f.closed);
+        });
+    }
+
+    /// Déroule la boucle de capture. Rend la surface choisie et les images sorties à chaque tour.
+    fn play(count: usize) -> Vec<(usize, Vec<i64>)> {
+        let mut e = encoder(count);
+        let (mut current, mut seed, mut log) = (None, 7u32, Vec::new());
+        for i in 0..5000 {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+            // Tantôt tout change, tantôt rien, tantôt une image sur deux.
+            let changed = match i / 500 % 3 { 0 => true, 1 => i % 100 == 0, _ => seed >> 16 & 1 == 0 };
+            if changed || current.is_none() {
+                let s = e.free_surface().expect("aucune surface libre");
+                let id = s + 1;
+                assert!(fake(|f| f.waiting.iter().all(|w| w.0 != id)), "surface encore lue");
+                current = Some(s);
+            }
+            e.submit(current.unwrap(), i).unwrap();
+            let mut out = Vec::new();
+            e.drain(|f, _, _, d| {
+                assert_eq!(d, [1, 2, 3, 4]);
+                out.push(f)
+            })
+            .unwrap();
+            log.push((current.unwrap(), out));
+        }
+        drop(e);
+        all_released(count);
+        log
+    }
+
+    #[test]
+    fn la_quatrieme_surface_ne_servait_jamais() {
+        let new = play(SURFACES);
+        assert_eq!(new, play(IN_FLIGHT + 1));
+        assert!(new[1].1.is_empty());
+        assert_eq!(new[2].1, vec![0i64]);
+    }
+
+    #[test]
+    fn tout_est_rendu_apres_un_echec() {
+        let mut e = encoder(SURFACES);
+        fake(|f| f.fail_encode = true);
+        assert!(e.submit(0, 0).is_err());
+        drop(e);
+        all_released(SURFACES);
+
+        let mut e = encoder(SURFACES);
+        for i in 0..SURFACES {
+            e.submit(i, i as i64).unwrap();
+        }
+        fake(|f| f.fail_lock = true);
+        assert!(e.drain(|_, _, _, _| {}).is_err());
+        drop(e);
+        all_released(SURFACES);
     }
 }

@@ -59,7 +59,8 @@ impl Engine {
             duration_s: cfg.duration_s,
             stop: AtomicBool::new(false),
             recording: AtomicBool::new(false),
-            video: Mutex::new(Ring::new(cfg.video_ring_bytes())),
+            // Dix secondes de marge : le temps qu'une sauvegarde démarre.
+            video: Mutex::new(Ring::with_span(cfg.video_ring_bytes(), (cfg.duration_s as i64 + 10) * cfg.fps as i64)),
             video_info: OnceLock::new(),
             audio: audio::track_layout(cfg).iter().map(|_| Mutex::new(Ring::new(audio_bytes))).collect(),
         });
@@ -230,6 +231,7 @@ impl App {
             }
             return;
         };
+        let hold = clip::Hold::new(sh.clone());
         let game = self.history.dominant(self.cfg.duration_s);
         let path = clip::file_path(&self.cfg.clips_dir, &game, &win::local_time());
         let sound = self.cfg.sound;
@@ -237,6 +239,7 @@ impl App {
             // Laisse au son le temps de rattraper l'instant de l'appui.
             std::thread::sleep(std::time::Duration::from_millis(250));
             let r = clip::save(&sh, end, &path);
+            drop(hold);
             match &r {
                 Ok(s) => log(format!("clip de {s:.1} s : {}", path.display())),
                 Err(e) => log(format!("clip non sauvegardé : {e}")),

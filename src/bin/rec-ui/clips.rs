@@ -9,7 +9,7 @@ impl Ui {
     /// Colonne des jeux. La première étoile réunit tous les clips.
     pub fn games(&mut self, ui: &mut egui::Ui) {
         let mut games: BTreeMap<&str, (usize, &Clip)> = BTreeMap::new();
-        for c in &self.clips {
+        for c in self.clips.iter() {
             games.entry(&c.game).or_insert((0, c)).0 += 1;
         }
         if self.game.as_ref().is_some_and(|g| !games.contains_key(g.as_str())) {
@@ -70,11 +70,11 @@ impl Ui {
     }
 
     pub fn library(&mut self, ui: &mut egui::Ui) {
-        let shown: Vec<Clip> = self.shown().cloned().collect();
+        let clips = self.clips.clone();
+        let shown: Vec<&Clip> = clips.iter().filter(|c| self.game.as_ref().is_none_or(|g| *g == c.game)).collect();
         // La couleur de chaque jeu vient de son clip le plus récent.
         let mut seen = std::collections::HashSet::new();
-        let firsts: Vec<_> = self.clips.iter().filter(|c| seen.insert(&c.game)).map(|c| c.path.clone()).collect();
-        firsts.iter().for_each(|p| self.want(p, false));
+        clips.iter().filter(|c| seen.insert(&c.game)).for_each(|c| self.want(&c.path, false));
 
         let Some(first) = shown.first() else {
             self.empty(ui);
@@ -290,7 +290,7 @@ impl Ui {
             ui.separator();
             if ui.button(RichText::new("Mettre à la corbeille").color(EMBER)).clicked() {
                 if library::recycle(&c.path) {
-                    self.clips.retain(|x| x.path != c.path);
+                    Arc::make_mut(&mut self.clips).retain(|x| x.path != c.path);
                     self.say("Clip mis à la corbeille");
                 } else {
                     self.say("Suppression impossible : le clip est peut-être en cours de lecture");

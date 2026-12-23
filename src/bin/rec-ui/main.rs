@@ -12,17 +12,19 @@ use rec::library::{self, Clip, Scanner};
 use rec::{ipc, win};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, TryRecvError, Sender};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
 enum Job {
-    Scan(PathBuf),
+    /// Dossier à lire, et la liste affichée si elle est déjà chargée.
+    Scan(PathBuf, Option<Arc<Vec<Clip>>>),
     /// Grande image pour le clip mis en avant, petite pour les autres.
     Thumb(PathBuf, bool),
 }
 enum Done {
-    Clips(Vec<Clip>),
+    Clips(Arc<Vec<Clip>>),
     Thumb(PathBuf, bool, Option<ColorImage>, Color32),
 }
 
@@ -63,7 +65,7 @@ struct Ui {
     saved: Config,
     draft: Config,
     monitors: Vec<Screen>,
-    clips: Vec<Clip>,
+    clips: Arc<Vec<Clip>>,
     loaded: bool,
     game: Option<String>,
     to_top: bool,
@@ -86,18 +88,27 @@ fn worker(ctx: Context, jobs: Receiver<Job>, out: Sender<Done>) {
     library::com_init();
     let mut scanner = Scanner::default();
     for j in jobs {
+        // Liste inchangée : la prochaine image la lira, inutile d'en dessiner une exprès.
+        let mut quiet = false;
         let r = match j {
-            Job::Scan(p) => Done::Clips(scanner.scan(&p)),
+            Job::Scan(p, shown) => {
+                let clips = Arc::new(scanner.scan(&p));
+                quiet = shown.is_some_and(|s| s == clips);
+                Done::Clips(clips)
+            }
             Job::Thumb(p, big) => {
+                // Opaque : la conversion sans calcul d'alpha donne les mêmes octets.
                 let t = library::thumbnail(&p, if big { 1280 } else { 480 });
                 let tint = t.as_ref().map_or(SOFT, |t| dominant(&t.1));
-                Done::Thumb(p, big, t.map(|(s, px)| ColorImage::from_rgba_unmultiplied(s, &px)), tint)
+                Done::Thumb(p, big, t.map(|(s, px)| ColorImage::from_rgba_premultiplied(s, &px)), tint)
             }
         };
         if out.send(r).is_err() {
             return;
         }
-        ctx.request_repaint();
+        if !quiet {
+            ctx.request_repaint();
+        }
     }
 }
 
@@ -247,7 +258,7 @@ impl Ui {
             draft: cfg.clone(),
             saved: cfg,
             monitors,
-            clips: Vec::new(),
+            clips: Arc::default(),
             loaded: false,
             game: None,
             to_top: false,
@@ -277,7 +288,7 @@ impl Ui {
             self.next_poll = t + Duration::from_secs(1);
         }
         if t >= self.next_scan {
-            let _ = self.jobs.send(Job::Scan(self.saved.clips_dir.clone()));
+            let _ = self.jobs.send(Job::Scan(self.saved.clips_dir.clone(), self.loaded.then(|| self.clips.clone())));
             self.next_scan = t + Duration::from_secs(3);
         }
         while let Ok(d) = self.done.try_recv() {
@@ -599,13 +610,17 @@ impl eframe::App for Ui {
         }
     }
 
+    /// Appelé même fenêtre réduite, quand `ui` ne l'est plus : le micro est alors relâché.
+    fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        if self.tab != Tab::Settings || self.page != settings::SOUND || ctx.input(|i| i.viewport().minimized == Some(true)) {
+            self.ear = Ear::default();
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
         self.capture_hotkey(&ctx);
-        if self.tab != Tab::Settings || self.page != settings::SOUND || ctx.input(|i| i.viewport().minimized == Some(true)) {
-            self.ear = Ear::default();
-        }
         if self.message.as_ref().is_some_and(|m| m.1.elapsed() > Duration::from_secs(4)) {
             self.message = None;
         }
@@ -659,6 +674,35 @@ mod tests {
         assert_eq!(date_label("2028-02-29", "2028-03-01"), "Hier");
         assert_eq!(date_label("2026-05-01", "2026-12-23"), "1er mai 2026");
         assert_eq!(date_label("n'importe quoi", "2026-12-23"), "n'importe quoi");
+    }
+
+    #[test]
+    fn liste_inchangee_sans_nouvelle_image() {
+        let root = std::env::temp_dir().join(format!("rec-ui-{}", std::process::id()));
+        let dir = root.join("Rust").join("2026-12-22");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Rust_2026-12-22_10-00-00.mp4"), b"x").unwrap();
+        let ((jobs, jr), (dt, done), ctx) = (channel(), channel(), Context::default());
+        let one = Arc::new(Scanner::default().scan(&root));
+        let none = Arc::default();
+        // Premier chargement, rien de neuf, clip remis en place, clip disparu, toujours vide.
+        for (p, shown) in [(&root, None), (&root, Some(&one)), (&root, Some(&none)), (&dir, Some(&one)), (&dir, Some(&none))] {
+            jobs.send(Job::Scan(p.clone(), shown.cloned())).unwrap();
+        }
+        drop(jobs);
+        worker(ctx.clone(), jr, dt);
+        std::fs::remove_dir_all(&root).unwrap();
+        // Toutes les réponses arrivent, mais seuls les trois changements demandent une image.
+        let n: Vec<_> = done.iter().map(|d| if let Done::Clips(c) = d { c.len() } else { 9 }).collect();
+        assert_eq!(n, [1, 1, 1, 0, 0]);
+        ctx.run_ui(RawInput::default(), |_| {}).drop_without_applying_deltas();
+        assert_eq!(ctx.repaint_causes().len(), 3);
+    }
+
+    #[test]
+    fn miniature_opaque_identique() {
+        let px: Vec<u8> = (0..=255u8).flat_map(|v| [v, 255 - v, v.wrapping_mul(7), 255]).collect();
+        assert!(ColorImage::from_rgba_premultiplied([16, 16], &px) == ColorImage::from_rgba_unmultiplied([16, 16], &px));
     }
 
     #[test]

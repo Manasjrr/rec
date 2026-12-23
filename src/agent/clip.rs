@@ -6,7 +6,7 @@ use crate::ring::{Meta, Ring};
 use crate::win;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 /// Paquets vidéo à garder : de l'image clé précédant `from` jusqu'à `to`.
 fn select(metas: &[Meta], from: i64, to: i64, max_gap: i64) -> Option<(usize, usize)> {
@@ -27,7 +27,7 @@ fn samples(metas: &[Meta], last: i64) -> Vec<Sample> {
         .iter()
         .zip(next.map(Some).chain([None]))
         .map(|(m, n)| Sample {
-            size: m.len as u32,
+            size: m.len,
             duration: n.map_or(last, |n| n - m.time) as u32,
             key: m.key,
         })
@@ -41,6 +41,23 @@ pub fn file_path(root: &Path, game: &str, t: &win::LocalTime) -> PathBuf {
         .map(|i| dir.join(if i == 1 { format!("{base}.mp4") } else { format!("{base}_{i}.mp4") }))
         .find(|p| !p.exists())
         .unwrap()
+}
+
+/// Suspend l'effacement par âge, de l'appui jusqu'à la fin de l'écriture : même avec un
+/// disque lent à répondre, la marge reste celle du tampon entier.
+pub struct Hold(Arc<Shared>);
+
+impl Hold {
+    pub fn new(sh: Arc<Shared>) -> Self {
+        sh.video.lock().unwrap().hold();
+        Self(sh)
+    }
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        self.0.video.lock().unwrap().release();
+    }
 }
 
 /// Enregistre les `duration_s` secondes précédant `end` (horloge commune).
@@ -101,12 +118,13 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
     let write = || -> io::Result<()> {
         let mut f = io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
         mp4::write(&mut f, &tracks, created, |c, out| {
-            // Verrou bref, une seconde de vidéo à la fois : la capture continue.
-            let r = rings[c.track].lock().unwrap();
-            for m in &metas[c.track][c.first..c.first + c.count] {
-                out.extend(r.get(m).ok_or_else(|| {
-                    io::Error::other("disque trop lent, début du clip déjà effacé")
-                })?);
+            let metas = &metas[c.track][c.first..c.first + c.count];
+            out.reserve(metas.iter().map(|m| m.len as usize).sum());
+            for m in metas {
+                // Verrou bref, un paquet à la fois : la capture n'attend jamais.
+                if !rings[c.track].lock().unwrap().read(m, out) {
+                    return Err(io::Error::other("disque trop lent, début du clip déjà effacé"));
+                }
             }
             Ok(())
         })?;
@@ -148,5 +166,66 @@ mod tests {
     fn images_sautees_allongent_la_precedente() {
         let m = ring(&[(0, true), (1, false), (4, false)]);
         assert_eq!(samples(&m, 1).iter().map(|s| s.duration).collect::<Vec<_>>(), [1, 3, 1]);
+    }
+
+    /// Empreinte FNV-1a du fichier, dates de création mises à zéro.
+    fn fingerprint(mut d: Vec<u8>) -> (usize, u64) {
+        for i in 4..d.len().min(200_000) {
+            if matches!(&d[i - 4..i], b"mvhd" | b"tkhd" | b"mdhd") {
+                d[i + 4..i + 20].fill(0);
+            }
+        }
+        (d.len(), d.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3)))
+    }
+
+    /// Dix minutes de paquets irréguliers dans des tampons qui ont fait plusieurs tours.
+    fn shared(video: Ring) -> Shared {
+        let info = super::super::VideoInfo { width: 1920, height: 1080, codec: VideoCodec::H264(vec![1, 2, 3, 4]) };
+        let (mut video, mut audio) = (video, Ring::new(400_000));
+        let mut x = 1u32;
+        let mut packet = |max: u32| {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (0..1 + (x >> 8) % max).map(|i| (x >> (i % 24)) as u8 ^ i as u8).collect::<Vec<_>>()
+        };
+        for i in (0..36_000i64).filter(|i| i % 97 != 5) {
+            let key = i % 120 == 0;
+            let d = packet(if key { 9_000 } else { 900 });
+            let (a, b) = d.split_at(d.len() / 3);
+            video.push(i, key, &[a, b]);
+        }
+        for i in 0..600 * RATE / FRAME {
+            audio.push(i * FRAME, true, &[&packet(200)]);
+        }
+        let sh = Shared {
+            t0: 0,
+            fps: 60,
+            duration_s: 20,
+            stop: Default::default(),
+            recording: Default::default(),
+            video: Mutex::new(video),
+            video_info: Default::default(),
+            audio: vec![Mutex::new(audio)],
+        };
+        let _ = sh.video_info.set(info);
+        sh
+    }
+
+    fn saved(sh: &Shared, name: &str) -> (f64, (usize, u64)) {
+        let dir = std::env::temp_dir().join(format!("rec-clip-{}-{name}", std::process::id()));
+        let path = dir.join("clip.mp4");
+        let s = save(sh, 599 * 10_000_000, &path).unwrap();
+        let d = std::fs::read(&path).unwrap();
+        let left = std::fs::read_dir(&dir).unwrap().count();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(left, 1, "fichier temporaire oublié");
+        (s, fingerprint(d))
+    }
+
+    #[test]
+    fn fichier_identique_octet_pour_octet() {
+        // Empreinte relevée avec la première version du tampon.
+        let wanted = (21.016666666666666, (720_172, 16_327_192_302_305_108_659));
+        assert_eq!(saved(&shared(Ring::new(1_500_000)), "plein"), wanted);
+        assert_eq!(saved(&shared(Ring::with_span(1_500_000, 30 * 60)), "allégé"), wanted);
     }
 }

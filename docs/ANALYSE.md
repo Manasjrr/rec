@@ -66,8 +66,10 @@ Débit x durée / 8, vidéo seule. Le son ajoute environ 3 Mo pour 2 minutes.
 | 20 Mb/s | 75 Mo | 150 Mo | 300 Mo | 750 Mo |
 | 40 Mb/s | 150 Mo | 300 Mo | 600 Mo | 1 500 Mo |
 
-C'est le tampon, et non le langage, qui domine la mémoire. L'application réserve
-environ 15 % de plus pour les pics de débit et l'image clé qui précède le clip.
+C'est le tampon, et non le langage, qui domine la mémoire. L'application s'autorise
+environ 15 % de plus pour les pics de débit et l'image clé qui précède le clip. C'est un
+plafond : la mémoire est prise au besoin, et ce qui dépasse la durée choisie de plus de
+10 secondes est rendu à Windows.
 
 Réglage par défaut : H.264 1080p 60 i/s à 20 Mb/s sur 2 minutes. HEVC est plus
 efficace, mais Windows ne le lit pas sans extension ; il reste proposé en option,
@@ -102,5 +104,15 @@ une vidéo en lecture.
 | 1080p 144 i/s HEVC, second écran, micro séparé | 1 692 images, aucune perdue |
 | Carte graphique chargée à 96 % par un calcul | 349 images, aucune perdue ; charge ralentie de moins de 3 %, dans la marge d'erreur |
 | H.264, HEVC, AV1 | décodés sans erreur par FFmpeg |
+
+Allègement du même jour, avant et après, à 22 Mb/s avec le micro mélangé :
+
+| Mesure | Avant | Après |
+|---|---:|---:|
+| Processeur, moyenne de 2 passages alternés | 3,7 % d'un cœur | 2,8 % d'un cœur |
+| Mémoire privée, tampon plein (varie avec l'image) | 547 Mo | 345 Mo |
+| Mémoire vidéo | 98 Mo | 87 Mo |
+| Fils d'exécution | 36 | 18 |
+| Images perdues, GPU à 80 % puis processeur saturé, 20 s | 0 | 0 |
 
 Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesurer.

@@ -43,18 +43,32 @@ fn title_of(h: HWND) -> String {
     from_wide(&b)
 }
 
-fn process_path(h: HWND) -> Option<String> {
+/// Dernier programme vu au premier plan. Son chemin et son nom de produit, longs à obtenir,
+/// ne changent pas tant qu'il tourne : ils ne sont demandés qu'une fois.
+struct Program {
+    pid: u32,
+    /// Heure de création : Windows réutilise les numéros de processus.
+    born: Option<(u32, u32)>,
+    path: String,
+    product: Option<String>,
+}
+
+fn program(pid: u32, seen: &mut Option<Program>) -> Option<&mut Program> {
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(h, Some(&mut pid));
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut b = [0u16; 1024];
-        let mut n = b.len() as u32;
-        let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        let born = GetProcessTimes(p, &mut c, &mut e, &mut k, &mut u)
+            .is_ok()
+            .then_some((c.dwHighDateTime, c.dwLowDateTime));
+        if born.is_none() || seen.as_ref().is_none_or(|s| (s.pid, s.born) != (pid, born)) {
+            let mut b = [0u16; 1024];
+            let mut n = b.len() as u32;
+            let r = QueryFullProcessImageNameW(p, PROCESS_NAME_WIN32, PWSTR(b.as_mut_ptr()), &mut n);
+            *seen = r.ok().map(|_| Program { pid, born, path: from_wide(&b[..n as usize]), product: None });
+        }
         let _ = CloseHandle(p);
-        r.ok()?;
-        Some(from_wide(&b[..n as usize]))
     }
+    seen.as_mut()
 }
 
 fn fullscreen(h: HWND) -> bool {
@@ -162,26 +176,35 @@ fn identify(path: &str, title: &str, fullscreen: bool, product: impl FnOnce() ->
     Some(product().filter(|p| !p.contains("Microsoft")).unwrap_or_else(|| clean(&stem)))
 }
 
-fn foreground() -> Option<String> {
+fn foreground(seen: &mut Option<Program>) -> Option<String> {
     let h = unsafe { GetForegroundWindow() };
     if h.is_invalid() {
         return None;
     }
-    let path = process_path(h)?;
-    identify(&path, &title_of(h), fullscreen(h), || product_name(&path)).map(|n| sanitize(&n))
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    let p = program(pid, seen)?;
+    let product = || {
+        p.product = p.product.take().or_else(|| product_name(&p.path));
+        p.product.clone()
+    };
+    identify(&p.path, &title_of(h), fullscreen(h), product).map(|n| sanitize(&n))
 }
 
 /// Historique du premier plan : un clip lancé après un alt-tab reste au bon jeu.
 #[derive(Default)]
-pub struct History(VecDeque<(i64, Option<String>)>);
+pub struct History {
+    samples: VecDeque<(i64, Option<String>)>,
+    seen: Option<Program>,
+}
 
 impl History {
     pub fn sample(&mut self, keep_s: u32) {
         let t = now();
-        self.0.push_back((t, foreground()));
+        self.samples.push_back((t, foreground(&mut self.seen)));
         let limit = t - keep_s as i64 * 10_000_000;
-        while self.0.front().is_some_and(|s| s.0 < limit) {
-            self.0.pop_front();
+        while self.samples.front().is_some_and(|s| s.0 < limit) {
+            self.samples.pop_front();
         }
     }
 
@@ -189,7 +212,7 @@ impl History {
     pub fn dominant(&self, duration_s: u32) -> String {
         let from = now() - duration_s as i64 * 10_000_000;
         let mut count: HashMap<&str, u32> = HashMap::new();
-        for g in self.0.iter().filter(|s| s.0 >= from).filter_map(|s| s.1.as_deref()) {
+        for g in self.samples.iter().filter(|s| s.0 >= from).filter_map(|s| s.1.as_deref()) {
             *count.entry(g).or_default() += 1;
         }
         count.into_iter().max_by_key(|c| c.1).map_or(DESKTOP, |c| c.0).to_string()
@@ -229,5 +252,20 @@ mod tests {
         assert_eq!(sanitize("  R.E.P.O. "), "R.E.P.O");
         assert_eq!(sanitize("???"), DESKTOP);
         assert_eq!(sanitize("con"), "con_");
+    }
+
+    #[test]
+    fn programme_memorise_sans_confusion() {
+        let me = std::process::id();
+        let exe = std::env::current_exe().unwrap().display().to_string();
+        let mut seen = None;
+        assert_eq!(program(me, &mut seen).unwrap().path, exe);
+        // Gardé tant que c'est le même processus…
+        seen.as_mut().unwrap().product = Some("gardé".into());
+        assert_eq!(program(me, &mut seen).unwrap().product.as_deref(), Some("gardé"));
+        // … et relu si le numéro a été repris par un autre.
+        seen.as_mut().unwrap().born = Some((0, 0));
+        let p = program(me, &mut seen).unwrap();
+        assert_eq!((p.path.as_str(), p.product.as_deref()), (exe.as_str(), None));
     }
 }

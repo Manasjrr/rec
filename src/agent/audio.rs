@@ -60,6 +60,17 @@ impl Timeline {
         let n = (end - self.end()).max(0) as usize * 2;
         self.data.extend(std::iter::repeat_n(0.0, n));
     }
+
+    /// Retire les premiers échantillons et les ajoute à `mix`. Deux boucles sur des blocs
+    /// contigus, que le compilateur vectorise (9 fois plus rapide qu'en passant par la file).
+    fn mix_into(&mut self, mix: &mut [f32]) {
+        let (a, b) = self.data.as_slices();
+        let (x, y) = mix.split_at_mut(a.len().min(mix.len()));
+        x.iter_mut().zip(a).for_each(|(m, v)| *m += v);
+        y.iter_mut().zip(b).for_each(|(m, v)| *m += v);
+        self.data.drain(..mix.len());
+        self.base += mix.len() as i64 / 2;
+    }
 }
 
 struct Stream {
@@ -140,6 +151,7 @@ impl Drop for Stream {
 /// Écoute le micro par défaut pour l'interface : son nom et son niveau. Rien n'est gardé.
 pub struct MicMeter {
     en: IMMDeviceEnumerator,
+    check_at: i64,
     stream: Stream,
     pub name: String,
 }
@@ -151,15 +163,20 @@ impl MicMeter {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let stream = Stream::open(&en, true)?;
             let name = device(&en, true)?.0.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
-            Ok(Self { en, stream, name })
+            Ok(Self { en, check_at: 0, stream, name })
         }
     }
 
     /// Plus forte valeur reçue depuis le dernier appel, de 0 à 1. Une erreur
     /// signale un micro débranché ou remplacé.
     pub fn peak(&mut self) -> WResult<f32> {
-        if device(&self.en, true)?.1 != self.stream.id {
-            return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
+        // Quatre fois par seconde suffit : cette lecture bloque 2,4 ms, à chaque image sinon.
+        let t = now();
+        if t >= self.check_at {
+            self.check_at = t + 2_500_000;
+            if device(&self.en, true)?.1 != self.stream.id {
+                return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
+            }
         }
         let mut peak = 0f32;
         self.stream.pump(|_, _, s| peak = s.unwrap_or_default().iter().fold(peak, |m, v| v.abs().max(m)))?;
@@ -322,8 +339,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
             mix.resize(n as usize * 2, 0f32);
             for s in it.by_ref().take(group.len()) {
                 s.line.silence_to(done + n);
-                mix.iter_mut().zip(s.line.data.drain(..n as usize * 2)).for_each(|(m, v)| *m += v);
-                s.line.base += n;
+                s.line.mix_into(&mut mix);
             }
             pcm.clear();
             pcm.extend(mix.iter().map(|v| (v.clamp(-1.0, 1.0) * 32767.0) as i16));
@@ -367,5 +383,31 @@ mod tests {
         assert_eq!(l.end(), 5480);
         l.place(Some(3520), 2400, Some(&[0.7; 4800]));
         assert_eq!(l.end(), 5920);
+    }
+
+    #[test]
+    fn le_melange_est_inchange() {
+        let bruit = |i: usize| ((i * 7919 % 2001) as f32 / 1000.0 - 1.0) * 1.3;
+        let mut l = Timeline { base: 7, data: VecDeque::new() };
+        let (mut coupee, mut i) = (false, 0);
+        for tour in 0..200 {
+            let n = 2048 * (1 + tour % 3);
+            while l.data.len() < n {
+                let s: Vec<f32> = (i..i + 960).map(bruit).collect();
+                l.place(None, 480, (i % 7 != 0).then_some(&s[..]));
+                i += 960;
+            }
+            coupee |= l.data.as_slices().0.len() < n;
+            let depart: Vec<f32> = (0..n).map(|k| bruit(k + tour)).collect();
+            // Ancien calcul.
+            let (mut attendu, mut file) = (depart.clone(), l.data.clone());
+            attendu.iter_mut().zip(file.drain(..n)).for_each(|(m, v)| *m += v);
+            let base = l.base;
+            let mut mix = depart;
+            l.mix_into(&mut mix);
+            assert!(mix.iter().zip(&attendu).all(|(a, b)| a.to_bits() == b.to_bits()));
+            assert_eq!((l.base, &l.data), (base + n as i64 / 2, &file));
+        }
+        assert!(coupee, "la file doit avoir été coupée en deux au moins une fois");
     }
 }
