@@ -3,12 +3,13 @@ use crate::win::wide;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use windows::core::{w, Interface, Result, HSTRING, PCWSTR};
-use windows::Win32::Foundation::SIZE;
+use windows::core::{w, Result, HSTRING, PCWSTR};
+use windows::Win32::Foundation::{HWND, SIZE};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -151,19 +152,31 @@ pub fn recycle(path: &Path) -> bool {
     unsafe { SHFileOperationW(&mut op) == 0 && !op.fAnyOperationsAborted.as_bool() }
 }
 
-pub fn pick_folder(start: &Path) -> Option<PathBuf> {
+/// Demande un dossier, devant la fenêtre `owner`. Bloque jusqu'à la réponse : à lancer dans son propre fil.
+pub fn pick_folder(start: &Path, owner: Option<HWND>) -> Option<PathBuf> {
     unsafe {
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
-        d.SetOptions(FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
+        d.SetOptions(d.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM).ok()?;
         if let Ok(i) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start), None) {
             let _ = d.SetFolder(&i);
         }
-        d.cast::<IModalWindow>().ok()?.Show(None).ok()?;
+        // Appel direct : passer par `cast::<IModalWindow>()` fait planter comdlg32.
+        d.Show(owner).ok()?;
         let name = d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
         let s = name.to_string().ok();
         CoTaskMemFree(Some(name.0 as _));
         s.map(PathBuf::from)
     }
+}
+
+/// Même demande sans bloquer : `done` reçoit la réponse dans un autre fil.
+/// À appeler depuis le fil de la fenêtre, qui reste inactive pendant le choix.
+pub fn ask_folder(start: PathBuf, done: impl FnOnce(Option<PathBuf>) + Send + 'static) {
+    let owner = unsafe { GetActiveWindow() }.0 as usize;
+    std::thread::spawn(move || {
+        com_init();
+        done(pick_folder(&start, (owner != 0).then_some(HWND(owner as _))));
+    });
 }
 
 #[cfg(test)]

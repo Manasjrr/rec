@@ -247,10 +247,14 @@ impl Ui {
         note(ui, "Rangés tout seuls par jeu, puis par jour.", SOFT);
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            if button(ui, "Changer de dossier", Kind::Quiet, true).clicked() {
-                if let Some(p) = library::pick_folder(&d.clips_dir) {
-                    d.clips_dir = p;
-                }
+            if button(ui, "Changer de dossier", Kind::Quiet, self.picking.is_none()).clicked() {
+                let (tx, rx) = channel();
+                let ctx = ui.ctx().clone();
+                library::ask_folder(d.clips_dir.clone(), move |p| {
+                    let _ = tx.send(p);
+                    ctx.request_repaint();
+                });
+                self.picking = Some(rx);
             }
             if button(ui, "Ouvrir", Kind::Quiet, true).clicked() {
                 let _ = std::fs::create_dir_all(&d.clips_dir);

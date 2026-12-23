@@ -12,7 +12,7 @@ use rec::library::{self, Clip, Scanner};
 use rec::{ipc, win};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver, TryRecvError, Sender};
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
@@ -77,6 +77,8 @@ struct Ui {
     next_scan: Instant,
     capture_key: Option<bool>,
     ear: Ear,
+    /// Choix de dossier en cours.
+    picking: Option<Receiver<Option<PathBuf>>>,
     message: Option<(String, Instant)>,
 }
 
@@ -259,6 +261,7 @@ impl Ui {
             next_scan: Instant::now(),
             capture_key: None,
             ear: Ear::default(),
+            picking: None,
             message: None,
         }
     }
@@ -291,6 +294,14 @@ impl Ui {
                     let tex = img.map(|i| (ctx.load_texture(p.to_string_lossy(), i, TextureOptions::LINEAR), tint));
                     if big { &mut self.posters } else { &mut self.thumbs }.insert(p, tex);
                 }
+            }
+        }
+        if let Some(r) = self.picking.as_ref().map(|p| p.try_recv()) {
+            if let Ok(Some(dir)) = &r {
+                self.draft.clips_dir = dir.clone();
+            }
+            if r != Err(TryRecvError::Empty) {
+                self.picking = None;
             }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
