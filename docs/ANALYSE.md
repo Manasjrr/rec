@@ -67,8 +67,9 @@ Débit x durée / 8, vidéo seule. Le son ajoute environ 3 Mo pour 2 minutes.
 | 40 Mb/s | 150 Mo | 300 Mo | 600 Mo | 1 500 Mo |
 
 C'est le tampon, et non le langage, qui domine la mémoire. L'application s'autorise
-environ 15 % de plus pour les pics de débit et l'image clé qui précède le clip. C'est un
-plafond : la mémoire est prise au besoin, et ce qui dépasse la durée choisie de plus de
+la moitié de plus : un jeu très animé reste au débit maximal de l'encodeur, 1,5 fois le débit
+moyen, et la durée doit tenir quand même. S'y ajoutent 6 secondes, pour l'image clé qui précède
+le clip. C'est un plafond : la mémoire est prise au besoin, et ce qui dépasse la durée choisie de plus de
 2 secondes est rendu à Windows. Pendant une sauvegarde, rien ne s'efface : le tampon peut
 alors grandir de 20 secondes, le temps qu'un disque endormi se réveille.
 
@@ -123,10 +124,12 @@ Un écran pivoté est redressé par la carte graphique. En H.264, les cartes gra
 
 ### Raccourcis
 
-Ceux du clavier sont réservés auprès de Windows et ne coûtent rien au repos. Windows ne
-permet pas de réserver un bouton de souris. Un filtre sur ses messages ajouterait un délai à
-chaque mouvement et peut déplaire aux anti-triches : rec lit donc l'état des boutons 60 fois
-par seconde, et seulement si l'un d'eux sert de raccourci (0,16 % d'un cœur).
+Ceux du clavier sont réservés auprès de Windows, mais un jeu peut couper ces annonces tant qu'il
+est devant (`RIDEV_NOHOTKEYS`), et Windows ne permet pas de réserver un bouton de souris. Un
+filtre sur les messages ajouterait un délai à chaque mouvement et peut déplaire aux
+anti-triches : rec lit donc aussi l'état des touches de ses raccourcis, 33 fois par seconde, ou
+60 si l'un d'eux est à la souris (0,2 à 0,3 % d'un cœur). Un appui vu des deux côtés compte une
+fois.
 
 ### Mise à jour
 

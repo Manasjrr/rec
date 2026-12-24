@@ -100,10 +100,10 @@ fn value(ui: &mut egui::Ui, big: &str, rest: &str) {
     p.text(pos2(b.right() + 14.0, b.bottom() - 13.0), Align2::LEFT_BOTTOM, rest, text(16.5), SOFT);
 }
 
-/// Taille d'un clip complet, image et son.
+/// Taille maximale d'un clip complet, image et son.
 fn file_size(d: &Config) -> u64 {
     let tracks = d.desktop_audio as u64 + (d.mic == Mic::Separate || !d.desktop_audio && d.mic != Mic::Off) as u64;
-    d.duration_s as u64 * (d.bitrate_mbps as u64 * 1_000_000 + tracks * AUDIO_BITRATE as u64) / 8
+    d.video_bytes(d.duration_s) + d.duration_s as u64 * tracks * AUDIO_BITRATE as u64 / 8
 }
 
 impl Ui {

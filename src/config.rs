@@ -240,15 +240,16 @@ impl Config {
         }
     }
 
-    /// Poids d'une durée de vidéo, sans le son.
+    /// Poids maximal d'une durée de vidéo, sans le son. Un jeu très animé reste au plafond de
+    /// l'encodeur, 1,5 fois le débit moyen.
     pub fn video_bytes(&self, seconds: u32) -> u64 {
-        self.bitrate_mbps as u64 * 1_000_000 / 8 * seconds as u64
+        self.bitrate_mbps as u64 * 1_000_000 / 8 * 3 / 2 * seconds as u64
     }
 
-    /// Capacité du tampon vidéo. La marge couvre les pics du débit variable et
-    /// l'écart jusqu'à l'image clé précédente.
+    /// Capacité du tampon vidéo, prise seulement au besoin : la durée et l'écart jusqu'à
+    /// l'image clé précédente, même au débit maximal.
     pub fn video_ring_bytes(&self) -> usize {
-        self.video_bytes(self.duration_s + 6) as usize * 11 / 10
+        self.video_bytes(self.duration_s + 6) as usize
     }
 
     /// Ce qui impose de relancer la capture (et donc de vider le tampon).
@@ -279,6 +280,19 @@ mod tests {
         assert_eq!(c.hotkey, Hotkey { mods: 2, vk: 120 });
         assert!(!c.film_hotkey.is_set() && !c.short_hotkey.is_set());
         assert!(c.updates && c.short_s == 30);
+    }
+
+    /// Une partie très animée, au débit maximal d'un bout à l'autre, garde toute la durée.
+    #[test]
+    fn duree_tenue_au_debit_maximal() {
+        let c = Config { duration_s: 120, fps: 60, bitrate_mbps: 22, ..Config::default() };
+        let mut r = crate::ring::Ring::with_span(c.video_ring_bytes(), (c.duration_s as i64 + 2) * 60);
+        let frame = vec![0u8; 22_000_000 / 8 * 3 / 2 / 60];
+        for i in 0..60 * 200i64 {
+            r.push(i, i % 120 == 0, &[&frame]);
+        }
+        let held = r.metas().next_back().unwrap().time - r.metas().next().unwrap().time;
+        assert!(held >= 120 * 60, "{} s", held / 60);
     }
 
     #[test]

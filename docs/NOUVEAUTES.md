@@ -1,6 +1,8 @@
-- rec accepte maintenant les cartes graphiques AMD et Intel, et les portables dont l'écran passe par la puce du processeur. Rien ne change avec une carte NVIDIA.
+- Les raccourcis marchent aussi dans les jeux qui coupent ceux des autres logiciels.
+- rec garde bien toute la durée choisie pendant les parties très animées. Avant, il pouvait n'en rester que les trois quarts. Il prend pour ça un peu plus de mémoire, seulement quand l'image bouge beaucoup.
+- Réglages : le poids maximal d'un clip et la mémoire annoncée tiennent compte de ces parties.
 
-**AMD et Intel, c'est nouveau :** pas encore essayé sur une vraie carte de ces marques. Si rec n'enregistre pas chez toi, ouvre un [ticket](https://github.com/Manasjrr/rec/issues) avec le nom de ta carte et le contenu de `rec.log`, à côté de `rec.exe` (efface ton nom s'il apparaît dans un dossier).
+**AMD et Intel :** acceptés depuis la 0.4.0, mais pas encore essayés sur une vraie carte de ces marques. Si rec n'enregistre pas chez toi, ouvre un [ticket](https://github.com/Manasjrr/rec/issues) avec le nom de ta carte et le contenu de `rec.log`, à côté de `rec.exe` (efface ton nom s'il apparaît dans un dossier).
 
 **Première installation :** ouvre le menu Démarrer, tape `powershell`, appuie sur Entrée, puis colle cette ligne :
 

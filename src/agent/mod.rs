@@ -509,8 +509,15 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             with_app(App::tick);
         }
         WM_HOTKEY => {
-            if let Some(a) = Action::ALL.get(wp.0.wrapping_sub(1)) {
-                with_app(|app| app.act(*a));
+            let i = wp.0.wrapping_sub(1);
+            if let Some(a) = Action::ALL.get(i) {
+                // Windows joint les touches à son annonce, rec non.
+                let (read, t) = (lp.0 == 0, GetMessageTime());
+                with_app(|app| {
+                    if !app.keys.echo(i, read, t) {
+                        app.act(*a);
+                    }
+                });
             }
         }
         // Fermeture de la session : un film ou un clip en cours est terminé proprement.
