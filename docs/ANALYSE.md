@@ -214,4 +214,15 @@ Les deux modes côte à côte, le 24/12/2026, 2 min en 1080p 60 i/s à 22 Mb/s, 
 | Mémoire vidéo | 87 Mo | 87 Mo |
 | Encodeur NVENC | 13 % | 13 % |
 
+Images perdues, le 24/12/2026 : un faux jeu en 1080p, sans limite d'images, garde la carte graphique
+à fond pendant que rec s'allume et s'éteint trois fois. Un second rec tournait sur l'autre écran
+pendant tout l'essai, avec comme sans.
+
+| Faux jeu | Sans rec | Avec rec | Écart |
+|---|---:|---:|---:|
+| Léger | 209,3 i/s | 203,0 i/s | -3,0 % |
+| Lourd | 82,5 i/s | 80,3 i/s | -2,7 % |
+
+Un clip d'une minute (168 Mo) se sauvegarde en 0,4 s sur un SSD.
+
 Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesurer.
