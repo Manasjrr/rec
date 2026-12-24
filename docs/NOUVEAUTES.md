@@ -1,3 +1,7 @@
+- Dans la fenêtre, la ligne du bas garde toujours la même courbe. Elle devenait plate quand les minutes étaient pleines.
+
+**Avec la 0.2.1, si tu viens de la 0.2.0 :**
+
 - Le son reste calé sur l'image, même après plusieurs heures.
 - Une coupure de courant, un disque débranché ou un antivirus trop curieux ne font plus perdre un clip ou un enregistrement.
 - Écrans agrandis à 125 % ou 150 %, pivotés ou très larges : l'image a la bonne taille et le bon sens.
