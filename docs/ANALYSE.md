@@ -227,3 +227,18 @@ pendant tout l'essai, avec comme sans.
 Un clip d'une minute (168 Mo) se sauvegarde en 0,4 s sur un SSD.
 
 Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesurer.
+
+## 7. Comparatif du README
+
+Décembre 2026, 1080p à 60 images par seconde, clips de 2 min, i7-9700K et RTX 4070 Ti.
+
+- **Mémoire vive de rec** : ce qu'affiche le Gestionnaire des tâches, tampon sur disque, fenêtre fermée,
+  sur le bureau. La mémoire réservée est de 160 Mo, ou 650 Mo avec le tampon en mémoire vive.
+- **Mémoire vive de ShadowPlay** : pas relevée dans le Gestionnaire des tâches. L'overlay NVIDIA
+  réserve 325 Mo, à comparer aux 160 Mo de rec.
+- **Medal** : pas mesuré. Mémoire annoncée par son site, taille de son installateur. En qualité maximale,
+  réglé sur Mémoire, il [demande 3 Go libres](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-).
+- **Taille de ShadowPlay** : toute l'application NVIDIA, dont il fait partie.
+- **Images perdues** : les méthodes diffèrent. Pour rec, le faux jeu ci-dessus ; pour les deux autres, un
+  site qui ne précise pas la sienne.
+- **AMD et Intel** : rec n'a pas encore été essayé sur une vraie carte de ces marques.
