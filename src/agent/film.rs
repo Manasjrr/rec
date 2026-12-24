@@ -4,7 +4,7 @@
 //! qui donnent aussi le temps d'absorber un disque lent. L'index du MP4 s'écrit à la fin ;
 //! un journal à côté permet de terminer le film après un plantage.
 use super::audio::{BITRATE, FRAME, RATE};
-use super::clip::{audio_from, file_path, video_kind};
+use super::clip::{audio_from, video_kind, Place};
 use super::{Shared, VideoInfo};
 use crate::mp4::{self, Chunk, Kind, Sample, Track, VideoCodec};
 use crate::ring::{self, Meta, Ring};
@@ -20,6 +20,8 @@ use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_D
 
 /// Place toujours laissée sur le disque : le film s'arrête avant.
 const KEEP_FREE: u64 = 1 << 30;
+/// Au-delà, les positions du son ne tiendraient plus sur 32 bits : un autre film prend la suite.
+const LONGEST: i64 = 24 * 3600;
 const PREFIX: &str = "rec-film-";
 const KEY: u32 = 1 << 31;
 
@@ -168,9 +170,8 @@ impl Files {
 
 /// Range un film terminé avec les clips du même jeu.
 fn place(root: &Path, tmp: &Path, h: &Head) -> io::Result<PathBuf> {
-    let path = file_path(root, &h.game, &h.date, &h.clock);
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::rename(tmp, &path)?;
+    let place = Place { root: root.into(), game: h.game.clone(), date: h.date.clone(), clock: h.clock.clone() };
+    let path = place.take(tmp)?;
     let _ = std::fs::remove_file(journal(tmp));
     Ok(path)
 }
@@ -198,6 +199,13 @@ pub fn repair(root: &Path, tmp: &Path) -> io::Result<(PathBuf, f64)> {
             break;
         }
         index.add(track as usize, &p);
+    }
+    if index.packets[0].is_empty() {
+        // Coupé avant la première image : il n'y a rien à récupérer.
+        drop((f, log));
+        let _ = std::fs::remove_file(tmp);
+        let _ = std::fs::remove_file(journal(tmp));
+        return Err(io::Error::other("aucune image"));
     }
     f.set_len(index.end)?;
     let s = index.close(&mut f, &head)?;
@@ -368,7 +376,8 @@ fn follow(sh: &Shared, from: Meta, stop: &AtomicI64, root: &Path, out: &mut File
         }
         out.flush()?;
         let full = n % 8 == 0 && win::free_space(root).is_some_and(|f| f < KEEP_FREE);
-        if asked || dead || full {
+        let long = out.index.packets[0].last().is_some_and(|p| p.0 as i64 >= LONGEST * fps);
+        if asked || dead || full || long {
             return Ok(if asked { End::Asked } else if full { End::DiskFull } else { End::Capture });
         }
         std::thread::park_timeout(Duration::from_millis(500));
@@ -441,6 +450,18 @@ mod tests {
         assert_eq!(s, 10.0);
         assert_eq!(mp4::read_duration(&path).unwrap(), 10.0);
         assert!(leftovers(&root).is_empty() && count(&root) == 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn film_coupe_avant_la_premiere_image() {
+        let root = dir("rien");
+        let mut f = files(&root);
+        f.flush().unwrap();
+        let tmp = f.tmp.clone();
+        drop(f);
+        assert!(repair(&root, &tmp).is_err());
+        assert_eq!(count(&root), 0);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

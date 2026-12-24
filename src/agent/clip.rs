@@ -44,13 +44,54 @@ fn samples(metas: &[Meta], last: i64) -> Vec<Sample> {
         .collect()
 }
 
-pub fn file_path(root: &Path, game: &str, date: &str, clock: &str) -> PathBuf {
-    let dir = root.join(game).join(date);
-    let base = format!("{game}_{date}_{clock}");
-    (1..)
-        .map(|i| dir.join(if i == 1 { format!("{base}.mp4") } else { format!("{base}_{i}.mp4") }))
-        .find(|p| !p.exists())
-        .unwrap()
+/// Où ranger un enregistrement : `<racine>\<jeu>\<date>\<jeu>_<date>_<heure>.mp4`.
+pub struct Place {
+    pub root: PathBuf,
+    pub game: String,
+    pub date: String,
+    pub clock: String,
+}
+
+impl Place {
+    fn dir(&self) -> PathBuf {
+        self.root.join(&self.game).join(&self.date)
+    }
+
+    fn base(&self) -> String {
+        format!("{}_{}_{}", self.game, self.date, self.clock)
+    }
+
+    /// Donne à `tmp` son nom définitif, sans jamais remplacer un fichier : deux
+    /// sauvegardes de la même seconde reçoivent des noms différents.
+    pub fn take(&self, tmp: &Path) -> io::Result<PathBuf> {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _turn = ONE_AT_A_TIME.lock();
+        let (dir, base) = (self.dir(), self.base());
+        std::fs::create_dir_all(&dir)?;
+        let path = (1..)
+            .map(|i| dir.join(if i == 1 { format!("{base}.mp4") } else { format!("{base}_{i}.mp4") }))
+            .find(|p| !p.exists())
+            .unwrap();
+        std::fs::rename(tmp, &path)?;
+        Ok(path)
+    }
+}
+
+/// Efface les clips inachevés laissés par une coupure avant l'instant `before`.
+pub fn sweep(root: &Path, before: std::time::SystemTime) {
+    let list = |p: &Path| std::fs::read_dir(p).into_iter().flatten().flatten().collect::<Vec<_>>();
+    for g in list(root) {
+        for d in list(&g.path()) {
+            let start = format!("{}_{}_", g.file_name().to_string_lossy(), d.file_name().to_string_lossy());
+            for f in list(&d.path()) {
+                let n = f.file_name().to_string_lossy().into_owned();
+                let old = || f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t < before);
+                if n.starts_with(&start) && n.ends_with(".tmp") && old() {
+                    let _ = std::fs::remove_file(f.path());
+                }
+            }
+        }
+    }
 }
 
 /// Suspend l'effacement par âge, de l'appui jusqu'à la fin de l'écriture : même avec un
@@ -70,14 +111,14 @@ impl Drop for Hold {
     }
 }
 
-/// Enregistre les `duration_s` secondes précédant `end` (horloge commune).
-pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
+/// Enregistre les `seconds` secondes précédant `end` (horloge commune).
+pub fn save(sh: &Shared, end: i64, seconds: u32, place: &Place) -> Result<(PathBuf, f64), String> {
     let info = sh.video_info.get().ok_or("la capture n'a pas encore démarré")?;
     let fps = sh.fps as i64;
     let to = (end - sh.t0) * fps / 10_000_000;
     let snap = |r: &Mutex<Ring>| r.lock().unwrap().metas().copied().collect::<Vec<_>>();
     let all = snap(&sh.video);
-    let (a, b) = select(&all, to - sh.duration_s as i64 * fps, to, fps * 5)
+    let (a, b) = select(&all, to - seconds.min(sh.duration_s) as i64 * fps, to, fps * 5)
         .ok_or("rien à sauvegarder pour l'instant")?;
     let mut rings = vec![&sh.video];
     let mut metas = vec![all[a..b].to_vec()];
@@ -107,17 +148,18 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
     }
 
     let io = |e: io::Error| format!("écriture du clip impossible : {e}");
-    std::fs::create_dir_all(path.parent().unwrap()).map_err(io)?;
+    let dir = place.dir();
+    std::fs::create_dir_all(&dir).map_err(io)?;
     let bytes: u64 = metas.iter().flatten().map(|m| m.len as u64).sum();
-    if win::free_space(path).is_some_and(|f| f < bytes + (200 << 20)) {
+    if win::free_space(&dir).is_some_and(|f| f < bytes + (200 << 20)) {
         return Err("espace disque insuffisant".into());
     }
-    let tmp = path.with_extension("tmp");
+    let tmp = dir.join(format!("{}-{}.tmp", place.base(), win::now()));
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    let write = || -> io::Result<()> {
-        let mut f = io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+    let write = || -> io::Result<PathBuf> {
+        let mut f = io::BufWriter::with_capacity(1 << 20, std::fs::File::create_new(&tmp)?);
         mp4::write(&mut f, &tracks, created, |c, out| {
             let metas = &metas[c.track][c.first..c.first + c.count];
             out.reserve(metas.iter().map(|m| m.len as usize).sum());
@@ -131,13 +173,13 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
         })?;
         f.flush()?;
         drop(f);
-        std::fs::rename(&tmp, path)
+        place.take(&tmp)
     };
-    write().map_err(|e| {
+    let path = write().map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         io(e)
     })?;
-    Ok((v1 - v0) as f64 / fps as f64)
+    Ok((path, (v1 - v0) as f64 / fps as f64))
 }
 
 #[cfg(test)]
@@ -214,12 +256,24 @@ mod tests {
 
     fn saved(sh: &Shared, name: &str) -> (f64, (usize, u64)) {
         let dir = std::env::temp_dir().join(format!("rec-clip-{}-{name}", std::process::id()));
-        let path = dir.join("clip.mp4");
-        let s = save(sh, 599 * 10_000_000, &path).unwrap();
-        let d = std::fs::read(&path).unwrap();
-        let left = std::fs::read_dir(&dir).unwrap().count();
+        let place = Place { root: dir.clone(), game: "Jeu".into(), date: "2026-12-24".into(), clock: "10-00-00".into() };
+        // Deux appuis dans la même seconde : deux fichiers entiers.
+        let one = || save(sh, 599 * 10_000_000, 20, &place).unwrap();
+        let ((p, s), (q, _)) = std::thread::scope(|t| {
+            let a = t.spawn(one);
+            (one(), a.join().unwrap())
+        });
+        let d = std::fs::read(&p).unwrap();
+        assert!(p != q && d.len() == std::fs::read(&q).unwrap().len());
+        let day = p.parent().unwrap();
+        assert_eq!(std::fs::read_dir(day).unwrap().count(), 2, "fichier temporaire oublié");
+        // Le balai n'enlève que nos restes.
+        for n in ["Jeu_2026-12-24_09-00-00.tmp", "a-moi.tmp"] {
+            std::fs::write(day.join(n), b"x").unwrap();
+        }
+        sweep(&dir, std::time::SystemTime::now() + std::time::Duration::from_secs(9));
+        assert_eq!(std::fs::read_dir(day).unwrap().count(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(left, 1, "fichier temporaire oublié");
         (s, fingerprint(d))
     }
 

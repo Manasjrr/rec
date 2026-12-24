@@ -7,6 +7,8 @@ use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, Ge
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::*;
+use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -140,6 +142,64 @@ pub fn set_autostart(on: bool) -> windows::core::Result<()> {
                 ERROR_FILE_NOT_FOUND => Ok(()),
                 e => e.ok(),
             }
+        }
+    }
+}
+
+/// Repère propre à un dossier, pour nommer un objet Windows.
+pub fn path_id(p: &Path) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    p.to_string_lossy().to_lowercase().hash(&mut h);
+    format!("_{:x}", h.finish())
+}
+
+/// Une seule fenêtre par installation : les suivantes réveillent la première.
+pub struct Only {
+    /// Demandes d'affichage, puis d'affichage des réglages.
+    asks: [HANDLE; 2],
+}
+
+unsafe impl Send for Only {}
+
+impl Only {
+    /// Rien si une fenêtre existe déjà : elle vient d'être appelée. `replace` attend au
+    /// contraire qu'elle se ferme, après une mise à jour.
+    pub fn new(settings: bool, replace: bool) -> Option<Self> {
+        let id = path_id(&crate::config::home());
+        let event = |n: u32| unsafe {
+            let name = wide(format!("Local\\rec_ui{id}_{n}"));
+            let h = CreateEventW(None, false, false, PCWSTR(name.as_ptr()));
+            (GetLastError() == ERROR_ALREADY_EXISTS, h)
+        };
+        for _ in 0..100 {
+            let ((taken, a), (_, b)) = (event(0), event(1));
+            // Sans ces événements, mieux vaut deux fenêtres qu'aucune.
+            let asks = [a.unwrap_or_default(), b.unwrap_or_default()];
+            if !taken {
+                return Some(Self { asks });
+            }
+            unsafe {
+                if !replace {
+                    let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    let _ = SetEvent(asks[settings as usize]);
+                }
+                let _ = asks.map(|h| CloseHandle(h));
+            }
+            if !replace {
+                return None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        None
+    }
+
+    /// Bloque jusqu'à la prochaine demande ; vrai si elle vise les réglages.
+    pub fn wait(&self) -> Option<bool> {
+        match unsafe { WaitForMultipleObjects(&self.asks, false, INFINITE) }.0 {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
         }
     }
 }

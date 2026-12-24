@@ -7,4 +7,5 @@ pub mod mp4;
 pub mod nvenc;
 pub mod ring;
 pub mod store;
+pub mod update;
 pub mod win;

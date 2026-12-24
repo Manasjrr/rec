@@ -1,0 +1,32 @@
+# Publie une version quand une étiquette `v1.2.3` est envoyée : teste, compile, puis met
+# rec.exe et rec-ui.exe à disposition. rec les propose alors à ceux qui l'ont déjà.
+name: Version
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+defaults:
+  run:
+    shell: pwsh
+env:
+  RUST: 1.100.1-x86_64-pc-windows-gnu
+jobs:
+  publier:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: L'étiquette et Cargo.toml annoncent la même version
+        run: |
+          $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml : $v, étiquette : $env:GITHUB_REF_NAME" }
+      - name: Encodeurs de Windows, absents des versions serveur
+        continue-on-error: true
+        run: Install-WindowsFeature Server-Media-Foundation
+      - run: rustup toolchain install $env:RUST --profile minimal
+      - run: cargo +$env:RUST test --locked
+      - run: cargo +$env:RUST build --release --locked
+      - name: Publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME target/release/rec.exe target/release/rec-ui.exe --title "rec $env:GITHUB_REF_NAME" --notes-file docs/NOUVEAUTES.md

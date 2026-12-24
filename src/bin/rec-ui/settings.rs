@@ -4,9 +4,13 @@ use crate::*;
 
 /// Numéro de la page Son.
 pub const SOUND: usize = 2;
-const PAGES: [&str; 4] = ["Clip", "Image", "Son", "Application"];
+/// Numéro de la page Application.
+pub const APP: usize = 4;
+/// Où commence le nom d'un raccourci : après trois touches.
+const NAMES_AT: f32 = 186.0;
+const PAGES: [&str; 5] = ["Clip", "Image", "Son", "Raccourcis", "Application"];
 
-fn head(ui: &mut egui::Ui, s: &str) {
+pub fn head(ui: &mut egui::Ui, s: &str) {
     ui.add_space(26.0);
     ui.label(RichText::new(s).font(title(21.0)));
     ui.add_space(4.0);
@@ -79,7 +83,7 @@ fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
     line(ui, "Usure estimée pour un SSD de 1 To garanti 600 To, avec le PC allumé 4 h par jour.", 13.5, SOFT);
 }
 
-fn note(ui: &mut egui::Ui, s: impl Into<String>, col: Color32) {
+pub fn note(ui: &mut egui::Ui, s: impl Into<String>, col: Color32) {
     ui.label(RichText::new(s).font(text(15.0)).color(col));
 }
 
@@ -114,6 +118,7 @@ impl Ui {
                     0 => self.page_clip(ui),
                     1 => self.page_image(ui),
                     SOUND => self.page_sound(ui),
+                    3 => self.page_keys(ui),
                     _ => self.page_app(ui),
                 }
             });
@@ -177,36 +182,83 @@ impl Ui {
             }
         }
 
-        head(ui, "Raccourcis");
-        self.shortcut(ui, false, "Sauvegarder un clip");
-        self.shortcut(ui, true, "Enregistrer l'écran, puis arrêter");
+        head(ui, "Enregistrer l'écran en entier");
         note(ui, format!("Une heure d'enregistrement pèse {} au plus, soit {} de la place libre sur {on}.", size_text(hour), percent(hour, free)), SOFT);
     }
 
+    fn page_keys(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(-12.0);
+        head(ui, "Raccourcis");
+        note(ui, "Au clavier ou avec les boutons de ta souris. Ils marchent aussi en jeu.", SOFT);
+        for (a, name) in [
+            (Action::Save, "Sauvegarder un clip"),
+            (Action::Film, "Enregistrer l'écran, puis arrêter"),
+            (Action::Short, "Sauvegarder un clip court"),
+            (Action::Pause, "Mettre rec en pause, puis reprendre"),
+            (Action::Open, "Ouvrir rec"),
+        ] {
+            self.shortcut(ui, a, name);
+            if a == Action::Short && self.draft.short_hotkey.is_set() {
+                ui.allocate_ui_with_layout(vec2(ui.available_width(), 38.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add_space(NAMES_AT);
+                    note(ui, "Durée du clip court", SOFT);
+                    ui.add_space(4.0);
+                    for s in [15, 30, 60] {
+                        if choice(ui, &duration_long(s), self.draft.short_s == s) {
+                            self.draft.short_s = s;
+                        }
+                    }
+                });
+            }
+        }
+        if Action::ALL.iter().any(|a| self.draft.key(*a).is_mouse()) {
+            note(ui, "Un bouton de souris garde aussi son rôle habituel dans tes jeux et ton navigateur.", SOFT);
+        }
+    }
+
     /// Un raccourci et ce qu'il fait ; un clic permet de le changer.
-    fn shortcut(&mut self, ui: &mut egui::Ui, film: bool, name: &str) {
-        let waiting = self.capture_key.is_some_and(|c| c.0 == film);
-        let key = |c: &Config| if film { c.film_hotkey } else { c.hotkey };
-        let keys = if waiting { "…".to_string() } else { hotkey_text(key(&self.draft)) };
+    fn shortcut(&mut self, ui: &mut egui::Ui, a: Action, name: &str) {
+        let waiting = self.capture_key.is_some_and(|c| c.0 == a);
+        let key = self.draft.key(a);
+        let keys = match key.is_set() {
+            _ if waiting => "…".to_string(),
+            true => hotkey_text(key),
+            false => "Aucun".into(),
+        };
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(600.0), 64.0), Sense::click());
         let hot = resp.hovered() || waiting;
         let p = ui.painter();
-        let caps = keycaps(p, r.left_center() + vec2(1.0, 0.0), &keys, 20.0, if hot { GOLD } else { BONE });
+        let idle = if key.is_set() { BONE } else { SOFT };
+        let caps = keycaps(p, r.left_center() + vec2(1.0, 0.0), &keys, 20.0, if hot { GOLD } else { idle });
         let (t, col) = if waiting {
-            ("Appuie sur les touches que tu veux. Échap pour annuler.", GOLD)
-        } else if self.status.is_some_and(|s| !if film { s.film_key_ok } else { s.hotkey_ok }) && key(&self.draft) == key(&self.saved) {
+            ("Appuie sur ce que tu veux. Échap pour annuler.", GOLD)
+        } else if self.refused(a) && key == self.saved.key(a) {
             ("Déjà pris par un autre logiciel. Clique pour en choisir un autre.", EMBER)
-        } else {
+        } else if key.is_set() {
             ("Clique pour le changer", SOFT)
+        } else {
+            ("Clique pour en choisir un", SOFT)
         };
-        let x = (caps.right() + 20.0).max(r.left() + 136.0);
-        line(p, pos2(x, r.center().y - 11.0), Align2::LEFT_CENTER, name, medium(16.5), BONE, r.right() - x);
-        line(p, pos2(x, r.center().y + 11.0), Align2::LEFT_CENTER, t, text(14.5), col, r.right() - x);
+        // Le raccourci principal se change, mais ne se retire pas.
+        let removable = key.is_set() && !waiting && a != Action::Save;
+        let x = (caps.right() + 20.0).max(r.left() + NAMES_AT);
+        let end = r.right() - if removable { 66.0 } else { 0.0 };
+        line(p, pos2(x, r.center().y - 11.0), Align2::LEFT_CENTER, name, medium(16.5), BONE, end - x);
+        line(p, pos2(x, r.center().y + 11.0), Align2::LEFT_CENTER, t, text(14.5), col, end - x);
         if resp.has_focus() && !waiting {
             p.rect_stroke(caps.expand(5.0), 9.0, Stroke::new(1.5, BONE), StrokeKind::Outside);
         }
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !waiting {
-            self.capture_key = Some((film, false));
+            self.capture_key = Some((a, false));
+        }
+        if removable {
+            let at = Rect::from_min_max(pos2(end, r.top()), r.max);
+            ui.scope_builder(UiBuilder::new().max_rect(at).layout(Layout::right_to_left(Align::Center)).id_salt(a as u8), |ui| {
+                if link(ui, "Retirer", 14.5, false).clicked() {
+                    *self.draft.key_mut(a) = Hotkey::NONE;
+                    self.capture_key = None;
+                }
+            });
         }
     }
 
@@ -379,5 +431,6 @@ impl Ui {
                 library::open(&d.clips_dir);
             }
         });
+        self.upgrades(ui);
     }
 }

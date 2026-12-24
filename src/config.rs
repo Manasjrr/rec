@@ -40,6 +40,32 @@ pub struct Hotkey {
     pub vk: u32,
 }
 
+impl Hotkey {
+    pub const NONE: Self = Self { mods: 0, vk: 0 };
+
+    pub fn is_set(self) -> bool {
+        self.vk != 0
+    }
+    /// Molette ou bouton de côté.
+    pub fn is_mouse(self) -> bool {
+        matches!(self.vk, 4..=6)
+    }
+}
+
+/// Ce qu'un raccourci peut déclencher. L'ordre sert de numéro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    Save,
+    Short,
+    Film,
+    Pause,
+    Open,
+}
+
+impl Action {
+    pub const ALL: [Self; 5] = [Self::Save, Self::Short, Self::Film, Self::Pause, Self::Open];
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -58,9 +84,16 @@ pub struct Config {
     pub hotkey: Hotkey,
     /// Commence ou arrête un film.
     pub film_hotkey: Hotkey,
+    /// Clip court : les `short_s` dernières secondes.
+    pub short_hotkey: Hotkey,
+    pub short_s: u32,
+    pub pause_hotkey: Hotkey,
+    pub open_hotkey: Hotkey,
     pub clips_dir: PathBuf,
     pub autostart: bool,
     pub sound: bool,
+    /// Demander à GitHub s'il existe une version plus récente, à l'ouverture de la fenêtre.
+    pub updates: bool,
 }
 
 impl Default for Config {
@@ -78,9 +111,14 @@ impl Default for Config {
             mic: Mic::Off,
             hotkey: Hotkey { mods: 0x0002, vk: 0x77 }, // Ctrl+F8
             film_hotkey: Hotkey { mods: 0x0002, vk: 0x78 }, // Ctrl+F9
+            short_hotkey: Hotkey::NONE,
+            short_s: 30,
+            pause_hotkey: Hotkey::NONE,
+            open_hotkey: Hotkey::NONE,
             clips_dir: PathBuf::new(),
             autostart: true,
             sound: true,
+            updates: true,
         }
     }
 }
@@ -102,12 +140,31 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut c: Config = std::fs::read(Self::path())
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+        let mut c = Self::read(&Self::path());
         c.sanitize();
         c
+    }
+
+    fn read(path: &Path) -> Self {
+        // Un antivirus peut tenir le fichier un instant : sans cet essai de plus, rec
+        // repartirait avec les réglages d'origine.
+        let bytes = (0..10).find_map(|_| match std::fs::read(path) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+            Err(_) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                None
+            }
+        });
+        let bytes = bytes.unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
+            if !bytes.is_empty() {
+                // Gardé à côté : le prochain enregistrement des réglages l'écraserait.
+                let _ = std::fs::write(path.with_extension("json.illisible"), &bytes);
+                crate::win::log(format!("réglages illisibles, ceux d'origine sont repris : {e}"));
+            }
+            Self::default()
+        })
     }
 
     /// Écrit dans un fichier temporaire puis renomme : jamais de réglages tronqués.
@@ -119,6 +176,7 @@ impl Config {
 
     pub fn sanitize(&mut self) {
         self.duration_s = self.duration_s.clamp(10, self.buffer.longest());
+        self.short_s = self.short_s.clamp(5, 300);
         self.fps = self.fps.clamp(15, 240);
         self.bitrate_mbps = self.bitrate_mbps.clamp(2, 150);
         if self.height != 0 {
@@ -126,6 +184,32 @@ impl Config {
         }
         if self.clips_dir.as_os_str().is_empty() {
             self.clips_dir = crate::win::default_clips_dir();
+        }
+        // Un raccourci ne sert qu'à une action : la première le garde.
+        for (i, a) in Action::ALL.into_iter().enumerate() {
+            if Action::ALL[..i].iter().any(|b| self.key(*b) == self.key(a)) {
+                *self.key_mut(a) = Hotkey::NONE;
+            }
+        }
+    }
+
+    pub fn key(&self, a: Action) -> Hotkey {
+        match a {
+            Action::Save => self.hotkey,
+            Action::Short => self.short_hotkey,
+            Action::Film => self.film_hotkey,
+            Action::Pause => self.pause_hotkey,
+            Action::Open => self.open_hotkey,
+        }
+    }
+
+    pub fn key_mut(&mut self, a: Action) -> &mut Hotkey {
+        match a {
+            Action::Save => &mut self.hotkey,
+            Action::Short => &mut self.short_hotkey,
+            Action::Film => &mut self.film_hotkey,
+            Action::Pause => &mut self.pause_hotkey,
+            Action::Open => &mut self.open_hotkey,
         }
     }
 
@@ -153,5 +237,32 @@ impl Config {
             && self.cursor == o.cursor
             && self.desktop_audio == o.desktop_audio
             && self.mic == o.mic
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anciens_reglages_et_raccourcis_en_double() {
+        // Écrit par une version sans les nouveaux raccourcis, avec celui des films déjà pris.
+        let mut c: Config = serde_json::from_str(r#"{"hotkey":{"mods":2,"vk":120},"clips_dir":"X"}"#).unwrap();
+        c.sanitize();
+        assert_eq!(c.hotkey, Hotkey { mods: 2, vk: 120 });
+        assert!(!c.film_hotkey.is_set() && !c.short_hotkey.is_set());
+        assert!(c.updates && c.short_s == 30);
+    }
+
+    #[test]
+    fn reglages_illisibles_gardes_a_cote() {
+        let dir = std::env::temp_dir().join(format!("rec-reglages-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        assert!(Config::read(&p) == Config::default());
+        std::fs::write(&p, "{ coupé").unwrap();
+        assert!(Config::read(&p) == Config::default());
+        assert_eq!(std::fs::read(dir.join("config.json.illisible")).unwrap(), std::fs::read(&p).unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

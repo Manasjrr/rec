@@ -20,16 +20,23 @@ cœur du processeur, mesuré hors jeu ([mesures](docs/ANALYSE.md)).
   est récupéré au lancement
 - Minutes gardées en mémoire vive (10 s à 20 min) ou sur le disque (jusqu'à 1 h)
 - Définition, images par seconde, débit et format (H.264, HEVC, AV1) réglables
+- Raccourcis au choix, au clavier ou avec les boutons de la souris : clip, clip court,
+  enregistrement, pause, ouvrir rec
+- Mise à jour depuis les réglages, en un clic
 - Lancement au démarrage de Windows
 - Clips rangés par jeu puis par date, avec miniatures
 
 Il faut Windows 10 ou 11 et une carte NVIDIA (AV1 : RTX 40 ou plus récente).
 
-![Les réglages de rec : durée des clips, mémoire vive ou disque, raccourcis](docs/images/reglages.webp)
+![Les réglages de rec : durée des clips, mémoire vive ou disque](docs/images/reglages.webp)
 
 ## Utilisation
 
-Place `rec.exe` et `rec-ui.exe` dans le même dossier, puis lance `rec.exe`.
+Télécharge `rec.exe` et `rec-ui.exe` depuis la
+[dernière version](https://github.com/Manasjrr/rec/releases/latest), place-les dans le même
+dossier, puis lance `rec.exe`. Au premier lancement, Windows peut afficher un avertissement :
+les programmes ne sont pas signés.
+
 L'agent s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le
 menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossier.
 
@@ -38,8 +45,20 @@ menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossi
 | `rec.exe` | lance l'agent si besoin et ouvre l'interface |
 | `rec.exe --agent` | agent seul |
 | `rec.exe --save` | sauvegarde un clip |
+| `rec.exe --short` | sauvegarde un clip court |
 | `rec.exe --film` | commence un enregistrement, ou l'arrête |
+| `rec.exe --pause` | met en pause, ou reprend |
 | `rec.exe --quit` | arrête l'agent |
+
+## Mise à jour
+
+À l'ouverture de sa fenêtre, rec demande à GitHub s'il existe une version plus récente, et
+l'annonce en haut. Le bouton est dans Réglages › Application. rec vérifie les fichiers reçus,
+remplace les anciens et se relance ; les clips et les réglages ne bougent pas. La recherche
+se coupe au même endroit.
+
+Avant la version 0.2.0, il faut le faire une fois à la main : quitte rec, remplace les deux
+fichiers et garde `config.json`.
 
 ## Compilation
 
@@ -47,6 +66,10 @@ menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossi
 cargo build --release
 cargo test
 ```
+
+Pour publier une version : changer `version` dans `Cargo.toml` et `docs/NOUVEAUTES.md`, puis
+envoyer l'étiquette `v` suivie du numéro. GitHub teste, compile et publie
+(`.github/workflows/version.yml`).
 
 ## Organisation du code
 
@@ -59,8 +82,11 @@ cargo test
 | `src/agent/clip.rs`, `src/mp4.rs` | sauvegarde sans réencodage |
 | `src/agent/film.rs` | enregistrement du début à la fin, et sa récupération |
 | `src/agent/game.rs` | détection du jeu |
+| `src/agent/keys.rs` | raccourcis du clavier et de la souris |
+| `src/update.rs` | recherche, vérification et installation des mises à jour |
 | `src/bin/rec-ui/main.rs` | fenêtre, barre du haut, mémoire et sauvegarde |
 | `src/bin/rec-ui/clips.rs`, `settings.rs` | bibliothèque et réglages |
+| `src/bin/rec-ui/upgrade.rs` | mise à jour, vue de la fenêtre |
 | `src/bin/rec-ui/look.rs` | couleurs, polices et commandes dessinées |
 
 Choix techniques et mesures : [docs/ANALYSE.md](docs/ANALYSE.md).

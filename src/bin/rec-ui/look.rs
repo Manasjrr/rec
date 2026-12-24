@@ -248,6 +248,20 @@ pub fn tab(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// Annonce discrète, à cliquer.
+pub fn notice(ui: &mut egui::Ui, s: &str) -> bool {
+    let g = ui.painter().layout_no_wrap(s.into(), medium(15.0), Color32::PLACEHOLDER);
+    let (r, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 16.0), Sense::click());
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    glow(p, r.left_center() + vec2(5.0, 1.0), 13.0, GOLD, 0.4);
+    p.circle_filled(r.left_center() + vec2(5.0, 1.0), 3.0, GOLD);
+    let at = pos2(r.left() + 18.0, r.center().y - g.size().y / 2.0);
+    p.galley_with_override_text_color(at, g, lerp_color(GOLD, BONE, h));
+    focus(p, &resp, r, 4.0);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 /// Un choix parmi plusieurs, posé dans une rangée.
 pub fn choice(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
     let g = ui.painter().layout_no_wrap(s.into(), if on { medium(15.5) } else { text(15.5) }, Color32::PLACEHOLDER);

@@ -392,6 +392,50 @@ impl Gpu {
     }
 }
 
+/// Écran à enregistrer : celui choisi, sinon le principal, sinon le premier.
+fn wanted<'a>(cfg: &Config, all: &'a [win::Monitor]) -> Option<&'a win::Monitor> {
+    all.iter().find(|m| m.name == cfg.monitor).or_else(|| all.iter().find(|m| m.primary)).or(all.first())
+}
+
+/// Suit les écrans éteints, débranchés ou revenus.
+struct Screens {
+    factory: IDXGIFactory1,
+    check_at: i64,
+    /// Depuis quand un autre écran devrait être enregistré.
+    moved: Option<i64>,
+}
+
+impl Screens {
+    fn new() -> WResult<Self> {
+        Ok(Self { factory: unsafe { CreateDXGIFactory1()? }, check_at: 0, moved: None })
+    }
+
+    /// Un écran rallumé demande une nouvelle sortie : l'ancienne ne rend plus d'images.
+    fn follow(&mut self, cfg: &Config, name: &str, output: &mut IDXGIOutput1) -> Result<(), Error> {
+        let t = now();
+        if t < self.check_at {
+            return Ok(());
+        }
+        self.check_at = t + 20_000_000;
+        if self.moved.is_none() && unsafe { self.factory.IsCurrent() }.as_bool() {
+            return Ok(());
+        }
+        // Pendant un changement, Windows peut refuser de répondre : on redemandera.
+        let (Ok(factory), Ok(all)) = (unsafe { CreateDXGIFactory1() }, win::monitors()) else { return Ok(()) };
+        self.factory = factory;
+        match wanted(cfg, &all) {
+            Some(m) if m.name == name => {
+                *output = m.output.clone();
+                self.moved = None;
+            }
+            // Un écran qui clignote en s'allumant ne doit pas vider la mémoire.
+            Some(_) if t - *self.moved.get_or_insert(t) > 100_000_000 => return Err("changement d'écran".into()),
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
 struct Grabber {
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
@@ -505,13 +549,9 @@ pub fn output_size(w: u32, h: u32, wanted: u32) -> (u32, u32) {
 }
 
 pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
+    let mut screens = Screens::new()?;
     let mons = win::monitors()?;
-    let mon = mons
-        .iter()
-        .find(|m| m.name == cfg.monitor)
-        .or_else(|| mons.iter().find(|m| m.primary))
-        .or(mons.first())
-        .ok_or("aucun écran détecté")?;
+    let mon = wanted(cfg, &mons).ok_or("aucun écran détecté")?;
     let gpu = Gpu::new(&mon.adapter)?;
     let out = output_size(mon.width, mon.height, cfg.height);
     let mut enc = Encoder::new(
@@ -552,6 +592,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         }
         // En retard, on saute des images plutôt que de décaler le son.
         frame += late.max(0);
+        screens.follow(cfg, &mon.name, &mut grabber.output)?;
         if grabber.grab(&gpu, &mut src, out, &nv12)? || current.is_none() {
             if let (Some(s), Some(free)) = (&mut src, enc.free_surface()) {
                 let cursor = grabber.shape.as_ref().filter(|_| grabber.visible).map(|c| (c, grabber.pos));

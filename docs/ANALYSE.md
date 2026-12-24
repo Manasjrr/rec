@@ -90,6 +90,20 @@ Il recopie les paquets du tampon au fur et à mesure, sans second encodage. L'in
 MP4 s'écrit à la fin. Un journal à côté du fichier permet de le reconstruire après un
 plantage. L'enregistrement s'arrête de lui-même s'il reste moins de 1 Go sur le disque.
 
+### Raccourcis
+
+Ceux du clavier sont réservés auprès de Windows et ne coûtent rien au repos. Windows ne
+permet pas de réserver un bouton de souris. Un filtre sur ses messages ajouterait un délai à
+chaque mouvement et peut déplaire aux anti-triches : rec lit donc l'état des boutons 60 fois
+par seconde, et seulement si l'un d'eux sert de raccourci (0,16 % d'un cœur).
+
+### Mise à jour
+
+La fenêtre, jamais l'agent, interroge GitHub par HTTPS. Les deux programmes ne sont acceptés
+que s'ils viennent du dépôt de rec, avec la taille et l'empreinte SHA-256 annoncées. Les
+anciens sont renommés, puis remis en place si une étape échoue. Les programmes n'étant pas
+signés, la confiance repose sur le compte GitHub qui publie.
+
 ## 5. Rangement des clips
 
 ```

@@ -375,7 +375,7 @@ pub fn read_duration(path: &std::path::Path) -> io::Result<f64> {
     let mut f = std::fs::File::open(path)?;
     let end = f.metadata()?.len();
     let (mut pos, mut h) = (0u64, [0u8; 48]);
-    while pos + 8 <= end {
+    while pos.saturating_add(8) <= end {
         f.seek(SeekFrom::Start(pos))?;
         f.read_exact(&mut h[..16])?;
         let mut size = u32::from_be_bytes(h[..4].try_into().unwrap()) as u64;
@@ -396,7 +396,7 @@ pub fn read_duration(path: &std::path::Path) -> io::Result<f64> {
                 return if scale == 0 { Err(bad()) } else { Ok(dur as f64 / scale as f64) };
             }
             _ if size < 8 => return Err(bad()),
-            _ => pos += size,
+            _ => pos = pos.saturating_add(size),
         }
     }
     Err(bad())

@@ -7,6 +7,7 @@
 # Fichiers créés par rec à côté du programme : réglages, journal, clips
 /config.json
 /config.json.tmp
+/config.json.illisible
 *.log
 /Clips/
 *.mp4

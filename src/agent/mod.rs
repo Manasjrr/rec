@@ -3,10 +3,11 @@ mod audio;
 mod clip;
 mod film;
 mod game;
+pub mod keys;
 pub mod tray;
 mod video;
 
-use crate::config::{home, Buffer, Config, Hotkey};
+use crate::config::{home, Action, Buffer, Config};
 use crate::ipc::{self, Status};
 use crate::mp4::VideoCodec;
 use crate::ring::Ring;
@@ -22,7 +23,6 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub use audio::{MicMeter, BITRATE as AUDIO_BITRATE};
@@ -121,8 +121,9 @@ struct App {
     film: Option<film::Film>,
     /// La capture s'est coupée pendant un film : en recommencer un dès qu'elle revient.
     film_again: bool,
-    hotkey_ok: bool,
-    film_key_ok: bool,
+    keys: keys::Keys,
+    /// Clips en cours d'écriture.
+    saves: Vec<JoinHandle<()>>,
     failures: u32,
     retry_at: i64,
     history: game::History,
@@ -132,8 +133,6 @@ struct App {
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
 
 const TIMER: usize = 1;
-const HOTKEY: i32 = 1;
-const FILM_HOTKEY: i32 = 2;
 
 /// Deux notes courtes, plus graves en cas d'échec, synthétisées une seule fois.
 fn chime(ok: bool) {
@@ -168,19 +167,11 @@ fn chime(ok: bool) {
 
 impl App {
     fn register_hotkeys(&mut self) {
-        let set = |id, k: Hotkey| unsafe {
-            let _ = UnregisterHotKey(Some(self.hwnd), id);
-            RegisterHotKey(Some(self.hwnd), id, HOT_KEY_MODIFIERS(k.mods) | MOD_NOREPEAT, k.vk).is_ok()
-        };
-        // Les deux sont d'abord rendus, pour pouvoir être échangés.
-        let _ = unsafe { UnregisterHotKey(Some(self.hwnd), FILM_HOTKEY) };
-        self.hotkey_ok = set(HOTKEY, self.cfg.hotkey);
-        self.film_key_ok = set(FILM_HOTKEY, self.cfg.film_hotkey);
-        if !self.film_key_ok {
-            log("raccourci d'enregistrement déjà utilisé par un autre logiciel");
-        }
-        if !self.hotkey_ok {
+        self.keys.set(self.hwnd, &self.cfg);
+        if self.keys.refused != 0 {
             log("raccourci déjà utilisé par un autre logiciel");
+        }
+        if self.keys.refused & 1 != 0 {
             tray::notify(self.hwnd, "Raccourci indisponible", "Un autre logiciel l'utilise déjà. Choisis-en un autre dans les réglages.");
         }
     }
@@ -222,7 +213,7 @@ impl App {
     fn reload(&mut self) {
         let new = Config::load();
         let restart = !new.same_capture(&self.cfg);
-        let key = (new.hotkey, new.film_hotkey) != (self.cfg.hotkey, self.cfg.film_hotkey) || !self.hotkey_ok || !self.film_key_ok;
+        let key = self.keys.refused != 0 || Action::ALL.iter().any(|a| new.key(*a) != self.cfg.key(*a));
         self.cfg = new;
         self.sync_autostart();
         if key {
@@ -240,6 +231,7 @@ impl App {
     /// Toutes les 2 s : jeu au premier plan et bonne santé de la capture.
     fn tick(&mut self) {
         self.collect_film();
+        self.keys.tick(self.hwnd, &self.cfg);
         if self.paused && self.film.is_none() && !self.film_again {
             return;
         }
@@ -271,7 +263,7 @@ impl App {
         tray::set(self.hwnd, self.look(), false);
     }
 
-    fn save(&self) {
+    fn save(&mut self, seconds: u32) {
         let end = now();
         let Some(sh) = self.engine.as_ref().map(|e| e.sh.clone()) else {
             if self.cfg.sound {
@@ -280,23 +272,51 @@ impl App {
             return;
         };
         let hold = clip::Hold::new(sh.clone());
-        let game = self.history.dominant(self.cfg.duration_s);
         let t = win::local_time();
-        let path = clip::file_path(&self.cfg.clips_dir, &game, &t.date(), &t.clock("-"));
+        let place = clip::Place {
+            root: self.cfg.clips_dir.clone(),
+            game: self.history.dominant(seconds),
+            date: t.date(),
+            clock: t.clock("-"),
+        };
         let sound = self.cfg.sound;
-        std::thread::spawn(move || {
+        self.saves.retain(|s| !s.is_finished());
+        self.saves.push(std::thread::spawn(move || {
             // Laisse au son le temps de rattraper l'instant de l'appui.
             std::thread::sleep(std::time::Duration::from_millis(250));
-            let r = clip::save(&sh, end, &path);
+            let r = clip::save(&sh, end, seconds, &place);
             drop(hold);
             match &r {
-                Ok(s) => log(format!("clip de {s:.1} s : {}", path.display())),
+                Ok((p, s)) => log(format!("clip de {s:.1} s : {}", p.display())),
                 Err(e) => log(format!("clip non sauvegardé : {e}")),
             }
             if sound {
                 chime(r.is_ok());
             }
-        });
+        }));
+    }
+
+    /// Avant de quitter : ce qui est en cours d'écriture est terminé.
+    fn finish(&mut self) {
+        self.end_film();
+        for s in self.saves.drain(..) {
+            let _ = s.join();
+        }
+    }
+
+    fn act(&mut self, a: Action) {
+        match a {
+            Action::Save => self.save(self.cfg.duration_s),
+            Action::Short => self.save(self.cfg.short_s),
+            Action::Film => self.toggle_film(),
+            Action::Pause => {
+                self.toggle_pause();
+                if self.cfg.sound {
+                    chime(!self.paused);
+                }
+            }
+            Action::Open => open_ui(&[]),
+        }
     }
 
     /// Commence un film, ou demande l'arrêt de celui en cours.
@@ -393,8 +413,7 @@ impl App {
         Status {
             recording: self.engine.as_ref().is_some_and(|e| e.sh.recording.load(Relaxed) && !e.video.is_finished()),
             paused: self.paused,
-            hotkey_ok: self.hotkey_ok,
-            film_key_ok: self.film_key_ok,
+            refused: self.keys.refused,
             film_s: self.filming().map(|f| f.seconds()).or(self.film_again.then_some(0)),
             buffered_s: self.engine.as_ref().map_or(0, Engine::buffered_s),
         }
@@ -427,15 +446,14 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_TIMER => {
             with_app(App::tick);
         }
-        WM_HOTKEY if wp.0 as i32 == FILM_HOTKEY => {
-            with_app(App::toggle_film);
-        }
         WM_HOTKEY => {
-            with_app(|a| a.save());
+            if let Some(a) = Action::ALL.get(wp.0.wrapping_sub(1)) {
+                with_app(|app| app.act(*a));
+            }
         }
-        // Fermeture de la session : un film en cours est terminé proprement.
+        // Fermeture de la session : un film ou un clip en cours est terminé proprement.
         WM_ENDSESSION if wp.0 != 0 => {
-            with_app(App::end_film);
+            with_app(App::finish);
         }
         ipc::WM_CMD => match wp.0 {
             ipc::STATUS => return LRESULT(with_app(|a| a.status().pack()).unwrap_or(0)),
@@ -443,7 +461,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with_app(App::reload);
             }
             ipc::SAVE => {
-                with_app(|a| a.save());
+                with_app(|a| a.act(Action::Save));
+            }
+            ipc::SHORT => {
+                with_app(|a| a.act(Action::Short));
             }
             ipc::TOGGLE_PAUSE => {
                 with_app(App::toggle_pause);
@@ -453,6 +474,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             ipc::FILM_DONE => {
                 with_app(App::collect_film);
+            }
+            ipc::KEYS => {
+                with_app(|a| match lp.0 {
+                    0 => a.keys.set(a.hwnd, &a.cfg),
+                    _ => a.keys.suspend(a.hwnd),
+                });
             }
             ipc::QUIT => {
                 let _ = DestroyWindow(h);
@@ -471,7 +498,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         },
         WM_DESTROY => {
             with_app(|a| {
-                a.end_film();
+                a.finish();
                 a.stop()
             });
             tray::remove(h);
@@ -489,8 +516,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 /// Lance l'agent. Faux s'il tournait déjà.
 pub fn run() -> windows::core::Result<bool> {
     unsafe {
-        // Une instance de test (`REC_HOME`) reste soumise à la même règle.
-        let _mutex = CreateMutexW(None, false, w!("Local\\rec_agent"))?;
+        let _mutex = CreateMutexW(None, false, ipc::lock())?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(false);
         }
@@ -498,13 +524,13 @@ pub fn run() -> windows::core::Result<bool> {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
-            lpszClassName: ipc::CLASS,
+            lpszClassName: ipc::class(),
             ..Default::default()
         };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            ipc::CLASS,
+            ipc::class(),
             w!("rec"),
             WS_POPUP,
             0,
@@ -529,26 +555,26 @@ pub fn run() -> windows::core::Result<bool> {
             paused: false,
             film: None,
             film_again: false,
-            hotkey_ok: false,
-            film_key_ok: false,
+            keys: Default::default(),
+            saves: Vec::new(),
             failures: 0,
             retry_at: 0,
             history: Default::default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
         tray::set(hwnd, tray::Look::Live, true);
-        let left = film::leftovers(&app.cfg.clips_dir);
-        if !left.is_empty() {
-            let root = app.cfg.clips_dir.clone();
-            std::thread::spawn(move || {
-                for p in left {
-                    match film::repair(&root, &p) {
-                        Ok((to, s)) => log(format!("enregistrement interrompu récupéré, {s:.1} s : {}", to.display())),
-                        Err(e) => log(format!("enregistrement interrompu illisible, {} : {e}", p.display())),
-                    }
+        // Restes d'une coupure : films à récupérer, clips inachevés à effacer.
+        let (left, root) = (film::leftovers(&app.cfg.clips_dir), app.cfg.clips_dir.clone());
+        let start = std::time::SystemTime::now();
+        std::thread::spawn(move || {
+            for p in left {
+                match film::repair(&root, &p) {
+                    Ok((to, s)) => log(format!("enregistrement interrompu récupéré, {s:.1} s : {}", to.display())),
+                    Err(e) => log(format!("enregistrement interrompu illisible, {} : {e}", p.display())),
                 }
-            });
-        }
+            }
+            clip::sweep(&root, start);
+        });
         app.register_hotkeys();
         app.sync_autostart();
         app.start();

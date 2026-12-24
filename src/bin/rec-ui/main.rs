@@ -3,13 +3,14 @@
 mod clips;
 mod look;
 mod settings;
+mod upgrade;
 
 use eframe::egui::{self, *};
 use look::*;
 use rec::agent::{output_size, MicMeter, AUDIO_BITRATE};
-use rec::config::{Buffer, Codec, Config, Hotkey, Mic};
+use rec::config::{Action, Buffer, Codec, Config, Hotkey, Mic};
 use rec::library::{self, Clip, Scanner};
-use rec::{ipc, win};
+use rec::{agent, ipc, win};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -77,8 +78,13 @@ struct Ui {
     status: Option<ipc::Status>,
     next_poll: Instant,
     next_scan: Instant,
-    /// Raccourci attendu : celui des films ou des clips, puis si l'attente a commencé.
-    capture_key: Option<(bool, bool)>,
+    /// Raccourci attendu : son action, puis si l'attente a commencé.
+    capture_key: Option<(Action, bool)>,
+    /// Dernière demande de suspendre les raccourcis, le temps d'en choisir un.
+    keys_off: Option<Instant>,
+    /// Demandes d'affichage venues d'un second lancement.
+    calls: Receiver<bool>,
+    news: upgrade::News,
     ear: Ear,
     /// Choix de dossier en cours.
     picking: Option<Receiver<Option<PathBuf>>>,
@@ -207,6 +213,9 @@ fn key_name(vk: u32) -> String {
         return format!("F{}", vk - 0x6F);
     }
     let special = match vk {
+        0x04 => "Clic molette",
+        0x05 => "Souris 4",
+        0x06 => "Souris 5",
         0x13 => "Pause",
         0x2C => "Impr. écran",
         0x90 => "Verr. num",
@@ -224,7 +233,11 @@ fn key_name(vk: u32) -> String {
     }
 }
 
+/// Vide s'il n'y a pas de raccourci.
 fn hotkey_text(h: Hotkey) -> String {
+    if !h.is_set() {
+        return String::new();
+    }
     let mut s = String::new();
     for (m, n) in [(MOD_CONTROL, "Ctrl"), (MOD_ALT, "Alt"), (MOD_SHIFT, "Maj"), (MOD_WIN, "Win")] {
         if h.mods & m.0 != 0 {
@@ -237,32 +250,37 @@ fn hotkey_text(h: Hotkey) -> String {
 
 /// Refuse les raccourcis qui empêcheraient d'écrire normalement.
 fn acceptable(h: Hotkey) -> bool {
-    let standalone = matches!(h.vk, 0x13 | 0x21..=0x24 | 0x2C | 0x2D | 0x60..=0x6F | 0x70..=0x87 | 0x91);
+    let standalone = matches!(h.vk, 5 | 6 | 0x13 | 0x21..=0x24 | 0x2C | 0x2D | 0x60..=0x6F | 0x70..=0x87 | 0x91);
     standalone || h.mods & (MOD_CONTROL.0 | MOD_ALT.0 | MOD_WIN.0) != 0
 }
 
 fn pressed_key() -> (u32, Option<u32>) {
     let down = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) } < 0;
-    let mut mods = 0;
-    for (vk, m) in [(0x11, MOD_CONTROL), (0x12, MOD_ALT), (0x10, MOD_SHIFT), (0x5B, MOD_WIN), (0x5C, MOD_WIN)] {
-        if down(vk) {
-            mods |= m.0;
-        }
-    }
-    let key = (0x08..0xFF)
-        .filter(|vk| !matches!(vk, 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5))
+    let key = (0x04..0xFF)
+        .filter(|vk| !matches!(vk, 0x07 | 0x10..=0x12 | 0x14 | 0x5B | 0x5C | 0xA0..=0xA5))
         .find(|vk| down(*vk));
-    (mods, key)
+    (agent::keys::held(), key)
 }
 
 impl Ui {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, only: win::Only, updated: bool) -> Self {
         install(&cc.egui_ctx);
         let (jobs, jr) = channel();
         let (dt, done) = channel();
         let ctx = cc.egui_ctx.clone();
         std::thread::spawn(move || worker(ctx, jr, dt));
+        let (tx, calls) = channel();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            while let Some(settings) = only.wait() {
+                if tx.send(settings).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
         let cfg = Config::load();
+        let news = upgrade::News::new(&cc.egui_ctx, cfg.updates);
         let monitors = win::monitors()
             .unwrap_or_default()
             .into_iter()
@@ -287,9 +305,12 @@ impl Ui {
             next_poll: Instant::now(),
             next_scan: Instant::now(),
             capture_key: None,
+            keys_off: None,
+            calls,
+            news,
             ear: Ear::default(),
             picking: None,
-            message: None,
+            message: updated.then(|| (format!("rec est à jour : version {}", rec::update::VERSION), Instant::now())),
         }
     }
 
@@ -336,6 +357,7 @@ impl Ui {
                 self.picking = None;
             }
         }
+        self.news.poll(ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
     }
 
@@ -370,6 +392,11 @@ impl Ui {
                     self.tab = t;
                     self.capture_key = None;
                 }
+            }
+            if self.news.waiting() && notice(ui, "Mise à jour disponible") {
+                self.tab = Tab::Settings;
+                self.page = settings::APP;
+                self.capture_key = None;
             }
         });
 
@@ -428,7 +455,12 @@ impl Ui {
                 (true, false) => "En appliquant, la mémoire repart de zéro.",
                 _ => "Des changements attendent.",
             };
-            p.text(inner.left_center(), Align2::LEFT_CENTER, t, text(16.0), if restart { GOLD } else { SOFT });
+            // Un refus se lit ici aussi, avant le rappel.
+            let (t, col) = match &self.message {
+                Some((m, _)) => (m.as_str(), GOLD),
+                None => (t, if restart { GOLD } else { SOFT }),
+            };
+            line(p, inner.left_center(), Align2::LEFT_CENTER, t, text(16.0), col, inner.width() - 260.0);
             ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
                 if button(ui, "Appliquer", Kind::Gold, true).clicked() {
                     self.apply();
@@ -501,7 +533,7 @@ impl Ui {
 
         let mut right = inner.right();
         ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
-            let keys = if self.status.is_some_and(|s| !s.hotkey_ok) { String::new() } else { hotkey_text(self.saved.hotkey) };
+            let keys = self.active_keys(Action::Save);
             let b = action(ui, "Sauvegarder un clip", &keys, Kind::Gold, live);
             right = b.rect.left();
             if b.clicked() {
@@ -512,7 +544,7 @@ impl Ui {
         let left_of = Rect::from_min_max(inner.min, pos2(right - 12.0, inner.max.y));
         ui.scope_builder(UiBuilder::new().max_rect(left_of).layout(Layout::right_to_left(Align::Center)), |ui| {
             let (t, kind) = if film.is_some() { ("Arrêter l'enregistrement", Kind::Ember) } else { ("Enregistrer l'écran", Kind::Quiet) };
-            let keys = if self.status.is_some_and(|s| !s.film_key_ok) { String::new() } else { hotkey_text(self.saved.film_hotkey) };
+            let keys = self.active_keys(Action::Film);
             let b = action(ui, t, &keys, kind, self.status.is_some());
             right = b.rect.left();
             let tip = "Garde tout, du début à la fin : une partie entière, un tuto…\nUn premier appui commence, un second arrête.";
@@ -543,14 +575,38 @@ impl Ui {
             None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
             None if live => (format!("{} {place} sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
             None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),
+            None if self.status.is_none() && track.width() < 265.0 => ("rec est arrêté".into(), SOFT),
             None if self.status.is_none() => ("Appuie sur lecture pour démarrer rec".into(), SOFT),
             None => (String::new(), SOFT),
         };
         line(p, pos2(track.center().x, r.bottom() - 25.0), Align2::CENTER_CENTER, &t, text(14.5), col, track.width());
     }
 
+    fn refused(&self, a: Action) -> bool {
+        self.status.is_some_and(|s| s.refused >> a as u8 & 1 != 0)
+    }
+
+    /// Raccourci à afficher sur un bouton ; vide s'il n'y en a pas ou s'il ne marche pas.
+    fn active_keys(&self, a: Action) -> String {
+        if self.refused(a) { String::new() } else { hotkey_text(self.saved.key(a)) }
+    }
+
     fn capture_hotkey(&mut self, ctx: &Context) {
-        let Some((film, armed)) = self.capture_key else { return };
+        // Sans cela, essayer un raccourci déjà en service le déclencherait.
+        if self.capture_key.is_some() {
+            if self.keys_off.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+                ipc::send_with(ipc::KEYS, 1);
+                self.keys_off = Some(Instant::now());
+            }
+        } else if self.keys_off.is_some() {
+            if pressed_key().1.is_none() {
+                ipc::send_with(ipc::KEYS, 0);
+                self.keys_off = None;
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
+        }
+        let Some((action, armed)) = self.capture_key else { return };
         ctx.request_repaint_after(Duration::from_millis(16));
         if !ctx.input(|i| i.focused) {
             self.capture_key = None;
@@ -560,7 +616,7 @@ impl Ui {
         if !armed {
             // Attend que les touches déjà enfoncées soient relâchées.
             if key.is_none() {
-                self.capture_key = Some((film, true));
+                self.capture_key = Some((action, true));
             }
             return;
         }
@@ -568,12 +624,12 @@ impl Ui {
             Some(0x1B) => self.capture_key = None,
             Some(vk) => {
                 let h = Hotkey { mods, vk };
-                let d = &mut self.draft;
-                let (mine, other) = if film { (&mut d.film_hotkey, d.hotkey) } else { (&mut d.hotkey, d.film_hotkey) };
-                if h == other {
-                    self.say("Ce raccourci sert déjà à l'autre action");
+                if Action::ALL.iter().any(|a| *a != action && self.draft.key(*a) == h) {
+                    self.say("Ce raccourci sert déjà à une autre action");
                 } else if acceptable(h) {
-                    *mine = h;
+                    *self.draft.key_mut(action) = h;
+                } else if h.is_mouse() {
+                    self.say("Ajoute Ctrl ou Alt : la molette seule sert trop souvent");
                 } else {
                     self.say("Ajoute Ctrl ou Alt à cette touche, sinon tu ne pourras plus l'écrire");
                 }
@@ -662,6 +718,13 @@ impl eframe::App for Ui {
 
     /// Appelé même fenêtre réduite, quand `ui` ne l'est plus : le micro est alors relâché.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        while let Ok(settings) = self.calls.try_recv() {
+            if settings {
+                self.tab = Tab::Settings;
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         if self.tab != Tab::Settings || self.page != settings::SOUND || ctx.input(|i| i.viewport().minimized == Some(true)) {
             self.ear = Ear::default();
         }
@@ -701,6 +764,9 @@ impl eframe::App for Ui {
 }
 
 fn main() -> eframe::Result {
+    let arg = |x: &str| std::env::args().any(|a| a == x);
+    let updated = arg(upgrade::DONE);
+    let Some(only) = win::Only::new(arg("--settings"), updated) else { return Ok(()) };
     library::com_init();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icones/fenetre.png")).unwrap_or_default();
     let viewport = ViewportBuilder::default()
@@ -710,7 +776,7 @@ fn main() -> eframe::Result {
         .with_inner_size([1180.0, 780.0])
         .with_min_inner_size([860.0, 560.0]);
     let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native("rec", options, Box::new(|cc| Ok(Box::new(Ui::new(cc)))))
+    eframe::run_native("rec", options, Box::new(|cc| Ok(Box::new(Ui::new(cc, only, updated)))))
 }
 
 #[cfg(test)]
@@ -761,5 +827,8 @@ mod tests {
         assert!(!acceptable(Hotkey { mods: MOD_SHIFT.0, vk: 0x41 }));
         assert!(acceptable(Hotkey { mods: MOD_CONTROL.0, vk: 0x41 }));
         assert_eq!(hotkey_text(Hotkey { mods: MOD_CONTROL.0, vk: 0x77 }), "Ctrl + F8");
+        assert!(acceptable(Hotkey { mods: 0, vk: 5 }) && !acceptable(Hotkey { mods: 0, vk: 4 }));
+        assert_eq!(hotkey_text(Hotkey { mods: MOD_ALT.0, vk: 6 }), "Alt + Souris 5");
+        assert_eq!(hotkey_text(Hotkey::NONE), "");
     }
 }

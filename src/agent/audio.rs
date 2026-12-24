@@ -28,6 +28,12 @@ fn index(t0: i64, t: i64) -> i64 {
     (t - t0) * RATE / 10_000_000
 }
 
+/// Heure de capture annoncée, si elle est crédible. Certains pilotes en donnent une fausse :
+/// la suivre rendrait la piste muette, ou remplirait la mémoire de silence.
+fn plausible(at: Option<i64>, t: i64) -> Option<i64> {
+    at.filter(|at| (t - 30_000_000..=t + 10_000_000).contains(at))
+}
+
 /// File d'échantillons stéréo continue, repérée par l'indice de son premier élément.
 struct Timeline {
     base: i64,
@@ -319,7 +325,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
                 // Suit le périphérique par défaut (casque branché, sortie changée…).
                 let moved = check && device(&en, s.mic).is_ok_and(|d| d.1 != st.id);
                 let line = &mut s.line;
-                let r = st.pump(|at, n, pcm| line.place(at.map(|t| index(sh.t0, t)), n, pcm));
+                let r = st.pump(|at, n, pcm| line.place(plausible(at, now()).map(|t| index(sh.t0, t)), n, pcm));
                 if r.is_err() || moved {
                     s.stream = None;
                     s.retry_at = 1;
@@ -383,6 +389,15 @@ mod tests {
         assert_eq!(l.end(), 5480);
         l.place(Some(3520), 2400, Some(&[0.7; 4800]));
         assert_eq!(l.end(), 5920);
+    }
+
+    #[test]
+    fn heure_fausse_ignoree() {
+        let t = 5_000_000_000;
+        assert_eq!(plausible(Some(t - 5_000_000), t), Some(t - 5_000_000));
+        for faux in [0, t * 1000, -t] {
+            assert_eq!(plausible(Some(faux), t), None);
+        }
     }
 
     #[test]
