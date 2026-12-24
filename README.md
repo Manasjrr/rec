@@ -39,7 +39,7 @@ la place de ceux de Windows.
 
 | | rec | ShadowPlay | Medal |
 |---|---|---|---|
-| Mémoire vive | **50 à 60 Mo** | – | [100 à 400 Mo](https://medal.tv/features) |
+| Mémoire vive | **50 à 60 Mo** | 245 Mo | [100 à 400 Mo](https://medal.tv/features) |
 | Taille | **6,6 Mo** | 611 Mo | 131 Mo |
 | Clip le plus long | **1 h** | [20 min](https://www.digitaltrends.com/computing/use-nvidia-shadowplay-for-recording-gameplay/) | [10 min](https://medal.tv/features) |
 | Où attendent tes minutes | disque ou mémoire vive | [disque](https://nlog.us/articles/is-nvidia-instant-replay-wearing-out-your-ssd) | [disque ou mémoire vive](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) |

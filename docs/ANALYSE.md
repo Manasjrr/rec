@@ -232,10 +232,11 @@ Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesur
 
 Décembre 2026, 1080p à 60 images par seconde, clips de 2 min, i7-9700K et RTX 4070 Ti.
 
-- **Mémoire vive de rec** : ce qu'affiche le Gestionnaire des tâches, tampon sur disque, fenêtre fermée,
-  sur le bureau. La mémoire réservée est de 160 Mo, ou 650 Mo avec le tampon en mémoire vive.
-- **Mémoire vive de ShadowPlay** : pas relevée dans le Gestionnaire des tâches. L'overlay NVIDIA
-  réserve 325 Mo, à comparer aux 160 Mo de rec.
+- **Mémoire vive de rec et de ShadowPlay** : comptée comme dans le Gestionnaire des tâches, les deux
+  enregistrant en même temps le bureau, 2 min gardées, fenêtres non comptées. Dix relevés en 100 s :
+  46 Mo pour rec, tampon sur disque ; 245 Mo pour ShadowPlay, soit les 7 programmes qu'il lance
+  (l'overlay 188, ses services 57). En mémoire réservée : 160 Mo pour rec, 360 Mo pour l'overlay seul.
+  Avec son tampon en mémoire vive, rec réserve 650 Mo.
 - **Medal** : pas mesuré. Mémoire annoncée par son site, taille de son installateur. En qualité maximale,
   réglé sur Mémoire, il [demande 3 Go libres](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-).
 - **Taille de ShadowPlay** : toute l'application NVIDIA, dont il fait partie.
