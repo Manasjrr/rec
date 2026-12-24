@@ -505,10 +505,9 @@ pub fn round(ui: &mut egui::Ui, d: f32, draw: impl FnOnce(&Painter, Pos2, Color3
     resp.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-/// La mémoire : un fil qui se remplit de lumière et se tend. En pause, il est coupé.
+/// La mémoire : un fil qui se remplit de lumière, toujours courbé pareil. En pause, il est coupé.
 pub fn memory_thread(p: &Painter, r: Rect, full: f32, paused: bool, live: bool) {
-    let sag = if paused { 15.0 } else { 11.0 * (1.0 - full) };
-    let at = |t: f32| pos2(r.left() + t * r.width(), r.center().y + sag * 4.0 * t * (1.0 - t));
+    let at = |t: f32| pos2(r.left() + t * r.width(), r.center().y + 11.0 * 4.0 * t * (1.0 - t));
     let run = |a: f32, b: f32| (0..=32).map(|i| at(a + (b - a) * i as f32 / 32.0)).collect::<Vec<_>>();
     let dim = Stroke::new(1.0, veil(if live { 64 } else { 40 }));
     if paused {
