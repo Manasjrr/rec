@@ -33,11 +33,15 @@ Windows ont aussi besoin du Media Feature Pack, gratuit chez Microsoft.
 
 ## Utilisation
 
-Télécharge `rec.exe` et `rec-ui.exe` depuis la
-[dernière version](https://github.com/Manasjrr/rec/releases/latest), place-les seuls dans un
-dossier à eux, par exemple `C:\rec`, puis lance `rec.exe`. Évite Téléchargements : un fichier
-piégé qui s'y trouverait pourrait être chargé à la place de ceux de Windows. Au premier
-lancement, Windows peut afficher un avertissement : les programmes ne sont pas signés.
+1. Télécharge [rec.zip](https://github.com/Manasjrr/rec/releases/latest/download/rec.zip).
+2. Clic droit dessus, « Extraire tout », dans un dossier que tu garderas, par exemple `C:\rec`.
+3. Lance `rec.exe`. Si Windows affiche un avertissement, clique sur « Informations
+   complémentaires », puis « Exécuter quand même » : les programmes ne sont pas signés.
+
+Le dossier contient deux programmes, à laisser ensemble : `rec.exe` enregistre en permanence et
+reste tout petit, `rec-ui.exe` est la fenêtre, ouverte seulement quand tu en as besoin.
+Donne-leur un dossier à eux plutôt que Téléchargements : un fichier piégé qui s'y trouverait
+pourrait être chargé à la place de ceux de Windows.
 
 L'agent s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le
 menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossier.
@@ -59,8 +63,8 @@ l'annonce en haut. Le bouton est dans Réglages › Application. rec vérifie le
 remplace les anciens et se relance ; les clips et les réglages ne bougent pas. La recherche
 se coupe au même endroit.
 
-Avant la version 0.2.0, il faut le faire une fois à la main : quitte rec, remplace les deux
-fichiers et garde `config.json`.
+Avant la version 0.2.0, il faut le faire une fois à la main : quitte rec, extrais `rec.zip` dans
+son dossier en remplaçant les deux programmes, et garde `config.json`.
 
 ## Compilation
 
