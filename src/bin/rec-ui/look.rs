@@ -184,29 +184,38 @@ pub enum Kind {
 }
 
 pub fn button(ui: &mut egui::Ui, s: &str, kind: Kind, on: bool) -> Response {
+    action(ui, s, "", kind, on)
+}
+
+/// Bouton qui porte son raccourci clavier sous son nom.
+pub fn action(ui: &mut egui::Ui, s: &str, keys: &str, kind: Kind, on: bool) -> Response {
     let g = ui.painter().layout_no_wrap(s.into(), medium(15.5), Color32::PLACEHOLDER);
-    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x + 36.0, 38.0), if on { Sense::click() } else { Sense::hover() });
+    let k = ui.painter().layout_no_wrap(keys.into(), medium(13.0), Color32::PLACEHOLDER);
+    let (tall, up) = if keys.is_empty() { (38.0, 0.0) } else { (52.0, 9.0) };
+    let round = tall / 2.0;
+    let (r, resp) = ui.allocate_exact_size(vec2(g.size().x.max(k.size().x) + 36.0, tall), if on { Sense::click() } else { Sense::hover() });
     let h = ui.ctx().animate_bool_with_time(resp.id, on && resp.hovered(), 0.12);
     let p = ui.painter();
     let ink = match (kind, on) {
         (Kind::Gold, true) => {
             glow(p, r.center(), r.width() * 0.75, GOLD, 0.10 + 0.14 * h);
-            p.rect_filled(r, 19.0, lerp_color(GOLD, Color32::WHITE, 0.28 * h));
+            p.rect_filled(r, round, lerp_color(GOLD, Color32::WHITE, 0.28 * h));
             Color32::from_rgb(34, 24, 8)
         }
         (Kind::Ember, true) => {
             glow(p, r.center(), r.width() * 0.75, EMBER, 0.12 + 0.14 * h);
-            p.rect_filled(r, 19.0, lerp_color(EMBER, Color32::WHITE, 0.2 * h));
+            p.rect_filled(r, round, lerp_color(EMBER, Color32::WHITE, 0.2 * h));
             Color32::from_rgb(30, 8, 4)
         }
         (_, on) => {
-            p.rect_filled(r, 19.0, veil((26.0 * h) as u8));
-            p.rect_stroke(r, 19.0, Stroke::new(1.0, veil(if on { 80 } else { 34 })), StrokeKind::Inside);
+            p.rect_filled(r, round, veil((26.0 * h) as u8));
+            p.rect_stroke(r, round, Stroke::new(1.0, veil(if on { 80 } else { 34 })), StrokeKind::Inside);
             if on { BONE } else { alpha(SOFT, 0.6) }
         }
     };
-    p.galley_with_override_text_color(r.center() - g.size() / 2.0, g, ink);
-    focus(p, &resp, r, 19.0);
+    p.galley_with_override_text_color(r.center() - vec2(0.0, up) - g.size() / 2.0, g, ink);
+    p.galley_with_override_text_color(r.center() + vec2(0.0, 11.0) - k.size() / 2.0, k, alpha(ink, 0.8));
+    focus(p, &resp, r, round);
     if on { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp }
 }
 

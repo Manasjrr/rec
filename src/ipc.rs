@@ -13,6 +13,8 @@ pub const TOGGLE_PAUSE: usize = 4;
 pub const STATUS: usize = 5;
 /// Commence un film, ou arrête celui en cours.
 pub const FILM: usize = 6;
+/// De l'agent à lui-même : le film est écrit.
+pub const FILM_DONE: usize = 7;
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Status {

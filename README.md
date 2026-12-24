@@ -1,7 +1,7 @@
 # rec
 
 Enregistreur d'écran léger pour Windows : il garde les dernières minutes et les sauvegarde
-en clip d'une simple combinaison de touches. Il filme aussi une partie entière.
+en clip d'une simple combinaison de touches. Il enregistre aussi une partie entière.
 
 ![La bibliothèque de rec : le dernier clip en grand, les autres rangés par jeu et par jour](docs/images/clips.webp)
 
@@ -15,8 +15,9 @@ cœur du processeur, mesuré hors jeu ([mesures](docs/ANALYSE.md)).
 
 - Image et son du PC, micro en option (mélangé ou sur une piste séparée)
 - Clip des dernières minutes : Ctrl + F8 par défaut
-- Film du début à la fin : Ctrl + F9 pour commencer, puis pour arrêter. Les clips restent
-  possibles pendant ce temps, et un film coupé par un plantage est récupéré au lancement
+- Enregistrement du début à la fin : Ctrl + F9 pour commencer, puis pour arrêter. Les clips
+  restent possibles pendant ce temps, et si rec plante, l'enregistrement
+  est récupéré au lancement
 - Minutes gardées en mémoire vive (10 s à 20 min) ou sur le disque (jusqu'à 1 h)
 - Définition, images par seconde, débit et format (H.264, HEVC, AV1) réglables
 - Lancement au démarrage de Windows
@@ -37,7 +38,7 @@ menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossi
 | `rec.exe` | lance l'agent si besoin et ouvre l'interface |
 | `rec.exe --agent` | agent seul |
 | `rec.exe --save` | sauvegarde un clip |
-| `rec.exe --film` | commence un film, ou l'arrête |
+| `rec.exe --film` | commence un enregistrement, ou l'arrête |
 | `rec.exe --quit` | arrête l'agent |
 
 ## Compilation
@@ -56,7 +57,7 @@ cargo test
 | `src/agent/audio.rs` | son du PC et micro |
 | `src/ring.rs`, `src/store.rs` | tampon circulaire, en mémoire ou sur disque |
 | `src/agent/clip.rs`, `src/mp4.rs` | sauvegarde sans réencodage |
-| `src/agent/film.rs` | film du début à la fin, et sa récupération |
+| `src/agent/film.rs` | enregistrement du début à la fin, et sa récupération |
 | `src/agent/game.rs` | détection du jeu |
 | `src/bin/rec-ui/main.rs` | fenêtre, barre du haut, mémoire et sauvegarde |
 | `src/bin/rec-ui/clips.rs`, `settings.rs` | bibliothèque et réglages |

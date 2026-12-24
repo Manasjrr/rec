@@ -165,9 +165,9 @@ impl Ui {
         }
 
         head(ui, "Raccourcis");
-        self.shortcut(ui, false, "Garder un clip");
-        self.shortcut(ui, true, "Filmer l'écran, puis arrêter");
-        note(ui, format!("Une heure de film pèse {} au plus, soit {} de la place libre sur {on}.", size_text(hour), percent(hour, free)), SOFT);
+        self.shortcut(ui, false, "Sauvegarder un clip");
+        self.shortcut(ui, true, "Enregistrer l'écran, puis arrêter");
+        note(ui, format!("Une heure d'enregistrement pèse {} au plus, soit {} de la place libre sur {on}.", size_text(hour), percent(hour, free)), SOFT);
     }
 
     /// Un raccourci et ce qu'il fait ; un clic permet de le changer.

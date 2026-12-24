@@ -304,7 +304,7 @@ impl Ui {
             let was = film(self.status);
             self.status = ipc::status();
             if was && !film(self.status) {
-                self.next_scan = t;
+                self.next_scan = t + Duration::from_millis(600);
             }
             self.next_poll = t + Duration::from_secs(1);
         }
@@ -424,7 +424,7 @@ impl Ui {
         if self.tab == Tab::Settings && self.draft != self.saved {
             let restart = !self.draft.same_capture(&self.saved);
             let t = match (restart, self.status.is_some_and(|s| s.film_s.is_some())) {
-                (true, true) => "En appliquant, le film s'arrête et la mémoire repart de zéro.",
+                (true, true) => "En appliquant, l'enregistrement s'arrête et la mémoire repart de zéro.",
                 (true, false) => "En appliquant, la mémoire repart de zéro.",
                 _ => "Des changements attendent.",
             };
@@ -444,7 +444,7 @@ impl Ui {
         let film = self.status.and_then(|s| s.film_s);
         let head = match self.status {
             None => "À l'arrêt".into(),
-            _ if film.is_some() => format!("Filme  {}", duration_text(film.unwrap_or(0) as f64)),
+            _ if film.is_some() => format!("Enregistre  {}", duration_text(film.unwrap_or(0) as f64)),
             Some(_) if paused => "En pause".into(),
             Some(_) if live => "Prêt".into(),
             Some(_) => "Démarre…".into(),
@@ -501,32 +501,29 @@ impl Ui {
 
         let mut right = inner.right();
         ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
-            let b = button(ui, "Sauvegarder un clip", Kind::Gold, live);
+            let keys = if self.status.is_some_and(|s| !s.hotkey_ok) { String::new() } else { hotkey_text(self.saved.hotkey) };
+            let b = action(ui, "Sauvegarder un clip", &keys, Kind::Gold, live);
             right = b.rect.left();
             if b.clicked() {
                 ipc::send(ipc::SAVE);
                 self.next_scan = Instant::now() + Duration::from_millis(900);
             }
         });
-        if live && inner.width() > 900.0 {
-            let keys = hotkey_text(self.saved.hotkey);
-            let p = ui.painter();
-            let ghost = keycaps(&p.with_clip_rect(Rect::NOTHING), Pos2::ZERO, &keys, 12.5, SOFT);
-            right -= ghost.width() + 16.0;
-            keycaps(p, pos2(right, inner.center().y), &keys, 12.5, SOFT);
-        }
-        let left_of = Rect::from_min_max(inner.min, pos2(right - 18.0, inner.max.y));
+        let left_of = Rect::from_min_max(inner.min, pos2(right - 12.0, inner.max.y));
         ui.scope_builder(UiBuilder::new().max_rect(left_of).layout(Layout::right_to_left(Align::Center)), |ui| {
-            let (t, kind) = if film.is_some() { ("Arrêter le film", Kind::Ember) } else { ("Filmer l'écran", Kind::Quiet) };
-            let b = button(ui, t, kind, self.status.is_some());
+            let (t, kind) = if film.is_some() { ("Arrêter l'enregistrement", Kind::Ember) } else { ("Enregistrer l'écran", Kind::Quiet) };
+            let keys = if self.status.is_some_and(|s| !s.film_key_ok) { String::new() } else { hotkey_text(self.saved.film_hotkey) };
+            let b = action(ui, t, &keys, kind, self.status.is_some());
             right = b.rect.left();
-            let tip = format!(
-                "Garde tout, du début à la fin : une partie entière, un tuto…\nUn premier appui commence, un second arrête : {}",
-                hotkey_text(self.saved.film_hotkey)
-            );
+            let tip = "Garde tout, du début à la fin : une partie entière, un tuto…\nUn premier appui commence, un second arrête.";
             if b.on_hover_text(tip).clicked() {
                 ipc::send(ipc::FILM);
+                // Répond dès le clic ; l'agent confirme juste après.
+                if let Some(s) = &mut self.status {
+                    s.film_s = if film.is_some() { None } else { Some(0) };
+                }
                 self.next_poll = Instant::now() + Duration::from_millis(300);
+                self.next_scan = Instant::now() + Duration::from_millis(900);
             }
         });
 
@@ -544,7 +541,7 @@ impl Ui {
             None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
             None if live => (format!("{} {place} sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
             None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),
-            None if self.status.is_none() => ("Appuie sur lecture pour démarrer l'enregistrement".into(), SOFT),
+            None if self.status.is_none() => ("Appuie sur lecture pour démarrer rec".into(), SOFT),
             None => (String::new(), SOFT),
         };
         line(p, pos2(track.center().x, r.bottom() - 25.0), Align2::CENTER_CENTER, &t, text(14.5), col, track.width());

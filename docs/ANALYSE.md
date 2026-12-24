@@ -84,11 +84,11 @@ fichier dès que l'agent s'arrête, même brutalement. La durée peut alors mont
 En contrepartie, le disque écrit sans arrêt : au plus 9,9 Go par heure à 22 Mb/s. À 4 heures
 par jour, cela fait 2,4 % par an des 600 To garantis pour un SSD courant de 1 To.
 
-### Film
+### Enregistrement du début à la fin
 
-Un film recopie les paquets du tampon au fur et à mesure, sans second encodage. L'index du
+Il recopie les paquets du tampon au fur et à mesure, sans second encodage. L'index du
 MP4 s'écrit à la fin. Un journal à côté du fichier permet de le reconstruire après un
-plantage. Le film s'arrête de lui-même s'il reste moins de 1 Go sur le disque.
+plantage. L'enregistrement s'arrête de lui-même s'il reste moins de 1 Go sur le disque.
 
 ## 5. Rangement des clips
 
@@ -130,22 +130,22 @@ Allègement du même jour, avant et après, à 22 Mb/s avec le micro mélangé :
 | Fils d'exécution | 36 | 18 |
 | Images perdues, GPU à 80 % puis processeur saturé, 20 s | 0 | 0 |
 
-Tampon sur disque et film, le 24/12/2026, 1080p 60 i/s à 22 Mb/s, bureau. Chaque valeur vient
+Tampon sur disque et enregistrement, le 24/12/2026, 1080p 60 i/s à 22 Mb/s, bureau. Chaque valeur vient
 d'un seul passage de 4 à 6 s :
 
 | Mesure | Mémoire vive | Disque |
 |---|---:|---:|
-| Processeur, sans film | 3,0 % d'un cœur | 2,9 % d'un cœur |
-| Processeur, avec film | 3,1 % d'un cœur | 3,2 % d'un cœur |
+| Processeur, sans enregistrement | 3,0 % d'un cœur | 2,9 % d'un cœur |
+| Processeur, avec enregistrement | 3,1 % d'un cœur | 3,2 % d'un cœur |
 | Mémoire privée, tampon plein | 534 Mo (2 min) | 158 Mo (15 s) |
-| Écriture, sans film | 0 | 2,8 Mo/s |
-| Écriture, avec film | 2,6 Mo/s | 5,3 Mo/s |
+| Écriture, sans enregistrement | 0 | 2,8 Mo/s |
+| Écriture, avec enregistrement | 2,6 Mo/s | 5,3 Mo/s |
 
 | Vérification | Résultat |
 |---|---|
-| Clip pendant un film, dans les deux modes | aucune image perdue, décodés sans erreur |
-| Tampon disque de 15 s ayant fait plusieurs tours, processeur saturé et écriture intense | clip et film HEVC, micro séparé : aucune image perdue |
-| Agent tué pendant un film | film de 5,4 s récupéré au lancement suivant |
-| Film pendant la pause, fermeture de session | films complets |
+| Clip pendant un enregistrement, dans les deux modes | aucune image perdue, décodés sans erreur |
+| Tampon disque de 15 s ayant fait plusieurs tours, processeur saturé et écriture intense | clip et enregistrement HEVC, micro séparé : aucune image perdue |
+| Agent tué pendant un enregistrement | enregistrement de 5,4 s récupéré au lancement suivant |
+| Enregistrement pendant la pause, fermeture de session | fichiers complets |
 
 Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesurer.

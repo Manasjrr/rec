@@ -52,7 +52,7 @@ pub fn set(h: HWND, look: Look, add: bool) {
     let tip = match look {
         Look::Live => "rec : prêt à garder un clip",
         Look::Paused => "rec : en pause",
-        Look::Film => "rec : film en cours",
+        Look::Film => "rec : enregistrement en cours",
     };
     copy(&mut d.szTip, tip);
     unsafe {
@@ -78,7 +78,7 @@ pub fn menu(h: HWND, look: Look, paused: bool) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
         let pause = HSTRING::from(if paused { "Reprendre" } else { "Mettre en pause" });
-        let film = if look == Look::Film { w!("Arrêter le film") } else { w!("Filmer l'écran") };
+        let film = if look == Look::Film { w!("Arrêter l'enregistrement") } else { w!("Enregistrer l'écran") };
         let _ = AppendMenuW(m, MF_STRING, 100, w!("Mes clips"));
         let _ = AppendMenuW(m, MF_STRING, 101, w!("Réglages"));
         let _ = AppendMenuW(m, MF_STRING, ipc::SAVE, w!("Sauvegarder un clip"));

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED};
@@ -248,6 +248,7 @@ fn pull(track: usize, ring: &Mutex<Ring>, c: &mut Cursor, to: i64, out: &mut Fil
 pub struct Film {
     /// Instant de l'arrêt demandé, 0 avant.
     stop: Arc<AtomicI64>,
+    done: Arc<AtomicBool>,
     game: Arc<Mutex<String>>,
     thread: std::thread::JoinHandle<(Result<(PathBuf, f64), String>, End)>,
     pub since: i64,
@@ -257,15 +258,18 @@ impl Film {
     pub fn start(sh: Arc<Shared>, root: PathBuf, game: String) -> Self {
         let (stop, game) = (Arc::new(AtomicI64::new(0)), Arc::new(Mutex::new(game)));
         let since = now();
-        let (s, g) = (stop.clone(), game.clone());
+        let done = Arc::new(AtomicBool::new(false));
+        let (s, g, d) = (stop.clone(), game.clone(), done.clone());
         let thread = std::thread::spawn(move || {
             // L'écran ne s'éteint pas tout seul pendant un film.
             unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED) };
             let mut end = End::Asked;
             let r = run(&sh, since, &s, &g, &root, &mut end).map_err(|e| e.to_string());
+            d.store(true, Relaxed);
+            crate::ipc::send(crate::ipc::FILM_DONE);
             (r, end)
         });
-        Self { stop, game, thread, since }
+        Self { stop, done, game, thread, since }
     }
 
     pub fn seconds(&self) -> u32 {
@@ -282,8 +286,13 @@ impl Film {
         self.thread.thread().unpark();
     }
 
+    /// Arrêt demandé : seule l'écriture de la fin reste à faire.
+    pub fn stopping(&self) -> bool {
+        self.stop.load(Relaxed) != 0
+    }
+
     pub fn finished(&self) -> bool {
-        self.thread.is_finished()
+        self.done.load(Relaxed) || self.thread.is_finished()
     }
 
     pub fn join(self) -> (Result<(PathBuf, f64), String>, End) {
