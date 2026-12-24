@@ -34,11 +34,24 @@ pub fn now() -> i64 {
 }
 
 pub fn free_space(dir: &Path) -> Option<u64> {
+    disk_space(dir).map(|d| d.0)
+}
+
+/// Mémoire vive du PC, en octets.
+pub fn total_memory() -> u64 {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let _ = unsafe { GlobalMemoryStatusEx(&mut m) };
+    m.ullTotalPhys
+}
+
+/// Place libre et taille du disque qui contient `dir`.
+pub fn disk_space(dir: &Path) -> Option<(u64, u64)> {
     // Le dossier peut ne pas exister encore : remonte au premier parent présent.
     let dir = dir.ancestors().find(|p| p.is_dir())?;
-    let mut n = 0;
-    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(dir).as_ptr()), Some(&mut n), None, None) }.ok()?;
-    Some(n)
+    let (mut free, mut total) = (0, 0);
+    unsafe { GetDiskFreeSpaceExW(PCWSTR(wide(dir).as_ptr()), Some(&mut free), Some(&mut total), None) }.ok()?;
+    Some((free, total))
 }
 
 /// `Vidéos\Clips`, ou le disque interne le plus libre si celui-ci manque de place.

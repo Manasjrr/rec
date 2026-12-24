@@ -18,6 +18,21 @@ pub enum Mic {
     Separate,
 }
 
+/// Où attendent les dernières minutes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Buffer {
+    Memory,
+    /// Fichier temporaire, sur le disque des clips.
+    Disk,
+}
+
+impl Buffer {
+    /// Durée la plus longue qu'on peut garder, en secondes.
+    pub fn longest(self) -> u32 {
+        if self == Buffer::Disk { 3600 } else { 1200 }
+    }
+}
+
 /// Raccourci global : modificateurs `MOD_*` et code de touche virtuelle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hotkey {
@@ -29,6 +44,7 @@ pub struct Hotkey {
 #[serde(default)]
 pub struct Config {
     pub duration_s: u32,
+    pub buffer: Buffer,
     /// Hauteur de sortie ; 0 garde celle de l'écran.
     pub height: u32,
     pub fps: u32,
@@ -40,6 +56,8 @@ pub struct Config {
     pub desktop_audio: bool,
     pub mic: Mic,
     pub hotkey: Hotkey,
+    /// Commence ou arrête un film.
+    pub film_hotkey: Hotkey,
     pub clips_dir: PathBuf,
     pub autostart: bool,
     pub sound: bool,
@@ -49,6 +67,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             duration_s: 120,
+            buffer: Buffer::Memory,
             height: 0,
             fps: 60,
             codec: Codec::H264,
@@ -58,6 +77,7 @@ impl Default for Config {
             desktop_audio: true,
             mic: Mic::Off,
             hotkey: Hotkey { mods: 0x0002, vk: 0x77 }, // Ctrl+F8
+            film_hotkey: Hotkey { mods: 0x0002, vk: 0x78 }, // Ctrl+F9
             clips_dir: PathBuf::new(),
             autostart: true,
             sound: true,
@@ -98,7 +118,7 @@ impl Config {
     }
 
     pub fn sanitize(&mut self) {
-        self.duration_s = self.duration_s.clamp(10, 1200);
+        self.duration_s = self.duration_s.clamp(10, self.buffer.longest());
         self.fps = self.fps.clamp(15, 240);
         self.bitrate_mbps = self.bitrate_mbps.clamp(2, 150);
         if self.height != 0 {
@@ -109,16 +129,22 @@ impl Config {
         }
     }
 
+    /// Poids d'une durée de vidéo, sans le son.
+    pub fn video_bytes(&self, seconds: u32) -> u64 {
+        self.bitrate_mbps as u64 * 1_000_000 / 8 * seconds as u64
+    }
+
     /// Capacité du tampon vidéo. La marge couvre les pics du débit variable et
     /// l'écart jusqu'à l'image clé précédente.
     pub fn video_ring_bytes(&self) -> usize {
-        let per_s = self.bitrate_mbps as usize * 1_000_000 / 8;
-        per_s * (self.duration_s as usize + 6) * 11 / 10
+        self.video_bytes(self.duration_s + 6) as usize * 11 / 10
     }
 
     /// Ce qui impose de relancer la capture (et donc de vider le tampon).
     pub fn same_capture(&self, o: &Config) -> bool {
         self.duration_s == o.duration_s
+            && self.buffer == o.buffer
+            && (self.buffer == Buffer::Memory || self.clips_dir == o.clips_dir)
             && self.height == o.height
             && self.fps == o.fps
             && self.codec == o.codec

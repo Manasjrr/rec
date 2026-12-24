@@ -12,6 +12,73 @@ fn head(ui: &mut egui::Ui, s: &str) {
     ui.add_space(4.0);
 }
 
+/// Titre suivi d'une bulle d'aide.
+fn head_help(ui: &mut egui::Ui, s: &str, bubble: impl FnOnce(&mut egui::Ui)) {
+    ui.add_space(26.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(s).font(title(21.0)));
+        help(ui, s, |ui| {
+            Frame::NONE.inner_margin(Margin::symmetric(12, 10)).show(ui, bubble);
+        });
+    });
+    ui.add_space(4.0);
+}
+
+/// Écritures garanties d'un SSD courant de 1 To, et heures d'usage par an à 4 h par jour.
+const SSD_LIFE: u64 = 600_000_000_000_000;
+const HOURS_A_YEAR: u64 = 4 * 365;
+/// Mémoire vive de l'agent sans les minutes gardées, mesurée en 1080p.
+const AGENT: u64 = 160 << 20;
+
+/// `E:`, ou le dossier entier s'il est ailleurs (réseau).
+fn drive(p: &Path) -> String {
+    match p.components().next() {
+        Some(std::path::Component::Prefix(x)) => x.as_os_str().to_string_lossy().into_owned(),
+        _ => p.display().to_string(),
+    }
+}
+
+/// « jusqu'à 3 % », mais « moins de 1 % ».
+fn up_to(part: u64, all: u64) -> String {
+    let p = percent(part, all);
+    if p.starts_with("moins") { p } else { format!("jusqu'à {p}") }
+}
+
+/// Mémoire vive ou disque, chiffres du PC à l'appui.
+fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
+    let (size, ram) = (d.video_ring_bytes() as u64, win::total_memory());
+    let of = |part, all| format!("{}, soit {}", percent(part, all), size_text(part));
+    let wear = percent(d.video_bytes(3600) * HOURS_A_YEAR, SSD_LIFE);
+    let rows = [
+        ("Mémoire vive prise", of(size + AGENT, ram), of(AGENT, ram)),
+        (&*format!("Place prise sur {}", drive(&d.clips_dir)), "0 %".into(), of(size, disk)),
+        ("Usure d'un SSD, par an", "0 %".into(), format!("{wear} au plus")),
+        ("Durée la plus longue", duration_long(Buffer::Memory.longest()), duration_long(Buffer::Disk.longest())),
+        ("À choisir pour", "des clips courts".into(), "des clips longs".into()),
+    ]
+    .map(|(a, b, c)| (a.to_string(), b, c));
+    let line = |ui: &mut egui::Ui, s: &str, size: f32, col: Color32| ui.label(RichText::new(s).font(text(size)).color(col));
+    line(ui, "Mémoire vive : rien n'est écrit, mais plus c'est long, plus ça en prend.", 15.5, BONE);
+    line(ui, "Disque : la mémoire vive reste libre pour tes jeux, mais rec écrit sans arrêt.", 15.5, BONE);
+    ui.add_space(8.0);
+    Grid::new("comparaison").num_columns(3).spacing(vec2(26.0, 9.0)).show(ui, |ui| {
+        ui.label("");
+        for (b, n) in [(Buffer::Memory, "Mémoire vive"), (Buffer::Disk, "Disque")] {
+            ui.label(RichText::new(n).font(medium(16.0)).color(if d.buffer == b { GOLD } else { BONE }));
+        }
+        ui.end_row();
+        for (a, b, c) in rows {
+            line(ui, &a, 15.0, SOFT);
+            line(ui, &b, 15.0, BONE);
+            line(ui, &c, 15.0, BONE);
+            ui.end_row();
+        }
+    });
+    ui.add_space(8.0);
+    line(ui, "L'image et le son sont les mêmes dans les deux cas.", 13.5, SOFT);
+    line(ui, "Usure estimée pour un SSD de 1 To garanti 600 To, avec le PC allumé 4 h par jour.", 13.5, SOFT);
+}
+
 fn note(ui: &mut egui::Ui, s: impl Into<String>, col: Color32) {
     ui.label(RichText::new(s).font(text(15.0)).color(col));
 }
@@ -57,38 +124,76 @@ impl Ui {
         let d = &mut self.draft;
         value(ui, &duration_long(d.duration_s), "par clip : ce qui vient de se passer quand tu appuies");
         ui.add_space(6.0);
-        let stops = [(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min"), (1200, "20 min")];
+        let mut stops = vec![(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min"), (1200, "20 min")];
+        if d.buffer == Buffer::Disk {
+            stops.extend([(1800, "30 min"), (3600, "1 h")]);
+        }
         slider(ui, "duree", &mut d.duration_s, &stops, |v| {
             let step = if v < 120 { 5 } else if v < 600 { 15 } else { 60 };
             (v + step / 2) / step * step
         });
-        let file = file_size(d);
-        let ram = d.video_ring_bytes() as u64;
-        note(ui, format!("Un clip pèse {} au plus. La mémoire vive en prend {} au plus.", size_text(file), size_text(ram)), SOFT);
-        if ram > 4 << 30 {
-            note(ui, "C'est beaucoup de mémoire vive : réduis la durée ou la qualité si tes jeux en manquent.", EMBER);
+        note(ui, format!("Un clip pèse {} au plus.", size_text(file_size(d))), SOFT);
+
+        let (free, disk) = win::disk_space(&d.clips_dir).unwrap_or_default();
+        let (size, ram) = (d.video_ring_bytes() as u64, win::total_memory());
+        head_help(ui, "Où garder ces minutes", |ui| compare(ui, d, disk));
+        ui.horizontal(|ui| {
+            for (b, n) in [(Buffer::Memory, "Mémoire vive"), (Buffer::Disk, "Disque")] {
+                if choice(ui, n, d.buffer == b) {
+                    d.buffer = b;
+                    d.sanitize();
+                }
+            }
+        });
+        let on = drive(&d.clips_dir);
+        let hour = file_size(&Config { duration_s: 3600, ..d.clone() });
+        match d.buffer {
+            Buffer::Memory => {
+                note(ui, format!("Prend {} de ta mémoire vive. Rien n'est écrit tant que tu ne gardes pas un clip.", up_to(size + AGENT, ram)), SOFT);
+                if size > ram / 4 {
+                    note(ui, "C'est beaucoup : choisis Disque, ou réduis la durée si tes jeux manquent de mémoire.", EMBER);
+                }
+            }
+            Buffer::Disk => {
+                note(ui, format!("Prend {} du disque {on} et presque pas de mémoire vive. Écrit jusqu'à {} par heure.", up_to(size, disk), size_text(hour)), SOFT);
+                // Le tampon en place compte dans la place déjà prise.
+                let held = if self.saved.buffer == Buffer::Disk { self.saved.video_ring_bytes() as u64 } else { 0 };
+                if free + held < size + (2 << 30) {
+                    note(ui, format!("Il n'y a pas assez de place libre sur {on} : réduis la durée, ou change de dossier."), EMBER);
+                }
+            }
         }
 
-        head(ui, "Raccourci");
-        let waiting = self.capture_key.is_some();
-        let keys = if waiting { "…".to_string() } else { hotkey_text(self.draft.hotkey) };
+        head(ui, "Raccourcis");
+        self.shortcut(ui, false, "Garder un clip");
+        self.shortcut(ui, true, "Filmer l'écran, puis arrêter");
+        note(ui, format!("Une heure de film pèse {} au plus, soit {} de la place libre sur {on}.", size_text(hour), percent(hour, free)), SOFT);
+    }
+
+    /// Un raccourci et ce qu'il fait ; un clic permet de le changer.
+    fn shortcut(&mut self, ui: &mut egui::Ui, film: bool, name: &str) {
+        let waiting = self.capture_key.is_some_and(|c| c.0 == film);
+        let key = |c: &Config| if film { c.film_hotkey } else { c.hotkey };
+        let keys = if waiting { "…".to_string() } else { hotkey_text(key(&self.draft)) };
         let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width().min(600.0), 64.0), Sense::click());
         let hot = resp.hovered() || waiting;
         let p = ui.painter();
         let caps = keycaps(p, r.left_center() + vec2(1.0, 0.0), &keys, 20.0, if hot { GOLD } else { BONE });
         let (t, col) = if waiting {
             ("Appuie sur les touches que tu veux. Échap pour annuler.", GOLD)
-        } else if self.status.is_some_and(|s| !s.hotkey_ok) && self.draft.hotkey == self.saved.hotkey {
+        } else if self.status.is_some_and(|s| !if film { s.film_key_ok } else { s.hotkey_ok }) && key(&self.draft) == key(&self.saved) {
             ("Déjà pris par un autre logiciel. Clique pour en choisir un autre.", EMBER)
         } else {
             ("Clique pour le changer", SOFT)
         };
-        line(p, pos2(caps.right() + 20.0, r.center().y), Align2::LEFT_CENTER, t, text(15.5), col, r.right() - caps.right() - 20.0);
+        let x = (caps.right() + 20.0).max(r.left() + 136.0);
+        line(p, pos2(x, r.center().y - 11.0), Align2::LEFT_CENTER, name, medium(16.5), BONE, r.right() - x);
+        line(p, pos2(x, r.center().y + 11.0), Align2::LEFT_CENTER, t, text(14.5), col, r.right() - x);
         if resp.has_focus() && !waiting {
             p.rect_stroke(caps.expand(5.0), 9.0, Stroke::new(1.5, BONE), StrokeKind::Outside);
         }
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !waiting {
-            self.capture_key = Some(false);
+            self.capture_key = Some((film, false));
         }
     }
 

@@ -6,4 +6,5 @@ pub mod library;
 pub mod mp4;
 pub mod nvenc;
 pub mod ring;
+pub mod store;
 pub mod win;

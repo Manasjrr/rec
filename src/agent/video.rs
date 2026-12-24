@@ -567,6 +567,9 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
                     sh.video.lock().unwrap().push(f, key, parts)
                 })
             })?;
+            if let Some(e) = sh.video.lock().unwrap().error() {
+                return Err(format!("le disque du tampon ne répond plus ({e})").into());
+            }
             sh.recording.store(true, Relaxed);
         }
         frame += 1;

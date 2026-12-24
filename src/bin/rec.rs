@@ -2,7 +2,7 @@
 //!
 //! - sans option : lance l'agent si besoin et ouvre l'interface ;
 //! - `--agent` : agent seul (démarrage de Windows) ;
-//! - `--save`, `--quit` : pilote l'agent déjà lancé.
+//! - `--save`, `--film`, `--quit` : pilote l'agent déjà lancé.
 #![windows_subsystem = "windows"]
 use rec::{agent, ipc, win};
 
@@ -10,6 +10,7 @@ fn main() {
     let arg = std::env::args().nth(1).unwrap_or_default();
     let ok = match arg.as_str() {
         "--save" => ipc::send(ipc::SAVE),
+        "--film" => ipc::send(ipc::FILM),
         "--quit" => ipc::send(ipc::QUIT),
         _ => {
             if arg != "--agent" {

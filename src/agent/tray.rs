@@ -19,6 +19,13 @@ fn pick(ico: &[u8], size: u32) -> Option<&[u8]> {
     ico.get(u(12)..u(12) + u(8))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Look {
+    Live,
+    Paused,
+    Film,
+}
+
 fn icon(paused: bool) -> HICON {
     unsafe {
         let n = GetSystemMetrics(SM_CXSMICON);
@@ -37,12 +44,17 @@ fn copy(dst: &mut [u16], s: &str) {
     dst.iter_mut().zip(s.encode_utf16().take(n)).for_each(|(d, c)| *d = c);
 }
 
-pub fn set(h: HWND, paused: bool, add: bool) {
+pub fn set(h: HWND, look: Look, add: bool) {
     let mut d = data(h);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = WM_TRAY;
-    d.hIcon = icon(paused);
-    copy(&mut d.szTip, if paused { "rec : en pause" } else { "rec : enregistrement" });
+    d.hIcon = icon(look == Look::Paused);
+    let tip = match look {
+        Look::Live => "rec : prêt à garder un clip",
+        Look::Paused => "rec : en pause",
+        Look::Film => "rec : film en cours",
+    };
+    copy(&mut d.szTip, tip);
     unsafe {
         let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &d);
         let _ = DestroyIcon(d.hIcon);
@@ -62,13 +74,15 @@ pub fn notify(h: HWND, title: &str, text: &str) {
     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &d) };
 }
 
-pub fn menu(h: HWND, paused: bool) {
+pub fn menu(h: HWND, look: Look, paused: bool) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let pause = HSTRING::from(if paused { "Reprendre l'enregistrement" } else { "Mettre en pause" });
+        let pause = HSTRING::from(if paused { "Reprendre" } else { "Mettre en pause" });
+        let film = if look == Look::Film { w!("Arrêter le film") } else { w!("Filmer l'écran") };
         let _ = AppendMenuW(m, MF_STRING, 100, w!("Mes clips"));
         let _ = AppendMenuW(m, MF_STRING, 101, w!("Réglages"));
         let _ = AppendMenuW(m, MF_STRING, ipc::SAVE, w!("Sauvegarder un clip"));
+        let _ = AppendMenuW(m, MF_STRING, ipc::FILM, film);
         let _ = AppendMenuW(m, MF_STRING, ipc::TOGGLE_PAUSE, &pause);
         let _ = AppendMenuW(m, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(m, MF_STRING, ipc::QUIT, w!("Quitter"));

@@ -2,7 +2,11 @@
 //!
 //! La mémoire est découpée en blocs, pris quand le débit l'exige et recyclés :
 //! aucune allocation par image, et rien n'est gardé au-delà de la durée utile.
+//! En mode disque, chaque bloc plein part dans un fichier (`store`).
+use crate::store::{Slab, Store, BLOCK};
 use std::collections::VecDeque;
+use std::io;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Meta {
@@ -14,19 +18,37 @@ pub struct Meta {
     pub key: bool,
 }
 
+impl Meta {
+    /// Position qui suit ce paquet : celle du suivant si rien ne manque.
+    pub fn end(&self) -> u64 {
+        self.off + self.len as u64
+    }
+    pub fn follows(&self, end: u64) -> bool {
+        self.off == end
+    }
+}
+
+enum Block {
+    Ram(Vec<u8>),
+    Disk(Arc<Slab>),
+}
+
 pub struct Ring {
     capacity: u64,
     /// Durée à garder, dans l'unité de `Meta::time`.
     span: i64,
     holds: u32,
     /// Blocs consécutifs ; un paquet peut être à cheval sur plusieurs.
-    blocks: VecDeque<Vec<u8>>,
+    blocks: VecDeque<Block>,
     block: usize,
     /// Numéro du premier bloc depuis l'origine.
     base: u64,
     spare: Vec<Vec<u8>>,
     metas: VecDeque<Meta>,
     end: u64,
+    /// Un paquet a été perdu : la suite est illisible jusqu'à la prochaine image clé.
+    lost: bool,
+    store: Option<Store>,
     #[cfg(test)]
     exhausted: bool,
 }
@@ -44,6 +66,8 @@ impl Ring {
             spare: Vec::new(),
             metas: VecDeque::new(),
             end: 0,
+            lost: false,
+            store: None,
             #[cfg(test)]
             exhausted: false,
         }
@@ -53,6 +77,15 @@ impl Ring {
     /// clé qui précède cette limite.
     pub fn with_span(capacity: usize, span: i64) -> Self {
         Self { span, ..Self::new(capacity) }
+    }
+
+    /// Même tampon, dont les blocs pleins vont sur le disque.
+    pub fn on(mut self, store: Option<Store>) -> Self {
+        if store.is_some() {
+            self.block = BLOCK;
+        }
+        self.store = store;
+        self
     }
 
     /// Pendant une sauvegarde, seul le manque de place efface des paquets.
@@ -77,16 +110,22 @@ impl Ring {
             self.expire(time.saturating_sub(self.span));
         }
         self.recycle();
-        if !self.reserve(self.end + len) {
+        self.lost &= !key;
+        if self.lost || !self.reserve(self.end + len) {
+            self.lost = true;
             return;
         }
         let off = self.end;
         for p in parts {
             let mut p = *p;
             while !p.is_empty() {
-                let b = &mut self.blocks[(self.end / self.block as u64 - self.base) as usize];
+                let i = (self.end / self.block as u64 - self.base) as usize;
+                let Block::Ram(b) = &mut self.blocks[i] else { unreachable!("bloc déjà rangé") };
                 let (now, later) = p.split_at(p.len().min(self.block - b.len()));
                 b.extend_from_slice(now);
+                if let (true, Some(s)) = (b.len() == self.block, &self.store) {
+                    self.blocks[i] = Block::Disk(s.put(std::mem::take(b)));
+                }
                 self.end += now.len() as u64;
                 p = later;
             }
@@ -111,8 +150,9 @@ impl Ring {
     fn recycle(&mut self) {
         let first = self.metas.front().map_or(self.end, |m| m.off);
         while (self.base + 1) * self.block as u64 <= first {
-            let Some(mut b) = self.blocks.pop_front() else { break };
+            let Some(b) = self.blocks.pop_front() else { break };
             self.base += 1;
+            let Block::Ram(mut b) = b else { continue };
             // Une petite réserve évite de rendre et de redemander sans cesse la même
             // mémoire ; le surplus retourne à Windows.
             if self.spare.len() <= self.blocks.len() / 32 {
@@ -126,9 +166,10 @@ impl Ring {
     fn reserve(&mut self, to: u64) -> bool {
         while (self.base + self.blocks.len() as u64) * (self.block as u64) < to {
             match self.spare.pop().or_else(|| self.alloc()) {
-                Some(b) => self.blocks.push_back(b),
-                // Mémoire du PC épuisée : on se contente de celle déjà obtenue.
-                None if self.metas.pop_front().is_some() => self.recycle(),
+                Some(b) => self.blocks.push_back(Block::Ram(b)),
+                // Mémoire du PC épuisée : on se contente de celle déjà obtenue. Effacer
+                // d'anciens paquets n'aiderait pas un disque trop lent.
+                None if self.store.is_none() && self.metas.pop_front().is_some() => self.recycle(),
                 None => return false,
             }
         }
@@ -140,6 +181,9 @@ impl Ring {
         if self.exhausted {
             return None;
         }
+        if let Some(s) = &self.store {
+            return s.buffer();
+        }
         let mut b = Vec::new();
         b.try_reserve_exact(self.block).ok()?;
         Some(b)
@@ -149,21 +193,51 @@ impl Ring {
         self.metas.iter()
     }
 
-    /// Ajoute à `out` le contenu d'un paquet. Faux s'il a été écrasé entre-temps.
-    pub fn read(&self, m: &Meta, out: &mut Vec<u8>) -> bool {
+    /// Paquets placés à partir de la position `off`.
+    pub fn since(&self, off: u64) -> impl Iterator<Item = &Meta> {
+        self.metas.range(self.metas.partition_point(|m| m.off < off)..)
+    }
+
+    /// Panne du disque qui porte le tampon.
+    pub fn error(&self) -> Option<&str> {
+        self.store.as_ref()?.error()
+    }
+
+    /// Copie dans `out` ce qui est en mémoire ; note dans `later` ce qui est sur le disque.
+    fn gather(&self, m: &Meta, out: &mut Vec<u8>, later: &mut Vec<(Arc<Slab>, usize, usize)>) -> bool {
         if self.metas.front().is_none_or(|f| m.off < f.off) {
             return false;
         }
-        let (mut at, end) = (m.off, m.off + m.len as u64);
+        let (mut at, end) = (m.off, m.end());
         while at < end {
-            let b = &self.blocks[(at / self.block as u64 - self.base) as usize];
             let from = (at % self.block as u64) as usize;
-            let n = (b.len() - from).min((end - at) as usize);
-            out.extend_from_slice(&b[from..from + n]);
+            let n = (self.block - from).min((end - at) as usize);
+            match &self.blocks[(at / self.block as u64 - self.base) as usize] {
+                Block::Ram(b) => out.extend_from_slice(&b[from..from + n]),
+                Block::Disk(s) => later.push((s.clone(), from, n)),
+            }
             at += n as u64;
         }
         true
     }
+}
+
+/// Ajoute à `out` le contenu d'un paquet. Faux s'il a été écrasé entre-temps.
+/// Le tampon n'est jamais bloqué pendant une lecture du disque.
+pub fn read(ring: &Mutex<Ring>, m: &Meta, out: &mut Vec<u8>) -> io::Result<bool> {
+    let (at, mut later) = (out.len(), Vec::new());
+    if !ring.lock().unwrap().gather(m, out, &mut later) {
+        return Ok(false);
+    }
+    if !later.is_empty() {
+        // Les blocs rangés précèdent toujours celui qui se remplit encore.
+        let tail = out.split_off(at);
+        for (s, from, n) in later {
+            s.read(from, n, out)?;
+        }
+        out.extend(tail);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -198,12 +272,20 @@ mod tests {
         (0..len).map(|i| (time as usize * 31 + i) as u8).collect()
     }
 
+    /// Lecture directe, pour les tests qui gardent le tampon sans verrou.
+    fn get(r: &Ring, m: &Meta, out: &mut Vec<u8>) -> bool {
+        let mut later = Vec::new();
+        let ok = r.gather(m, out, &mut later);
+        assert!(later.is_empty());
+        ok
+    }
+
     fn check(r: &Ring) {
         let mut out = Vec::new();
         let mut prev = None;
         for m in r.metas() {
             out.clear();
-            assert!(r.read(m, &mut out));
+            assert!(get(r, m, &mut out));
             assert_eq!(out, data(m.time, m.len as usize));
             assert!(prev.is_none_or(|p| p + 1 == m.time), "suite de paquets trouée");
             prev = Some(m.time);
@@ -231,7 +313,7 @@ mod tests {
             assert!(memory(&r) <= 10_000 + 2 * r.block);
             check(&r);
         }
-        assert!(!r.read(&seen[0], &mut Vec::new()), "un paquet écrasé ne doit pas être relu");
+        assert!(!get(&r, &seen[0], &mut Vec::new()), "un paquet écrasé ne doit pas être relu");
     }
 
     #[test]
@@ -295,5 +377,60 @@ mod tests {
         r.push(1, true, &[&[2; 10]]);
         r.push(2, true, &[&[3; 10]]);
         assert_eq!(r.metas().map(|m| m.time).collect::<Vec<_>>(), [2]);
+    }
+
+    #[test]
+    fn apres_une_perte_attend_une_image_cle() {
+        let mut r = Ring::new(100_000);
+        r.exhausted = true;
+        r.push(0, true, &[&[1; 10]]);
+        r.exhausted = false;
+        r.push(1, false, &[&[2; 10]]);
+        r.push(2, true, &[&[3; 10]]);
+        r.push(3, false, &[&[4; 10]]);
+        assert_eq!(r.metas().map(|m| m.time).collect::<Vec<_>>(), [2, 3]);
+    }
+
+    #[test]
+    fn sur_disque_rend_les_memes_paquets() {
+        let dir = std::env::temp_dir().join(format!("rec-store-{}", std::process::id()));
+        let store = Store::open(&dir).unwrap();
+        // Six blocs au plus, une centaine écrits en tout : les cases doivent resservir.
+        let ring = Mutex::new(Ring::with_span(6 << 20, i64::MAX).on(Some(store.clone())));
+        let ram = Mutex::new(Ring::with_span(6 << 20, i64::MAX));
+        let mut old = None;
+        for i in 0..2000i64 {
+            let len = 1 + (i * 7919 % if i % 50 == 0 { 1_500_001 } else { 40_001 }) as usize;
+            let d = data(i, len);
+            for r in [&ring, &ram] {
+                r.lock().unwrap().push(i, i % 10 == 0, &[&d[..len / 2], &d[len / 2..]]);
+            }
+            let first = *ring.lock().unwrap().metas().next().unwrap();
+            old.get_or_insert(first);
+            if i % 100 == 99 {
+                if i % 200 == 199 {
+                    store.settle();
+                }
+                let all: Vec<_> = ring.lock().unwrap().metas().copied().collect();
+                assert_eq!(all.len(), ram.lock().unwrap().metas().len());
+                for m in &all {
+                    let (mut a, mut b) = (vec![9], vec![9]);
+                    assert!(read(&ring, m, &mut a).unwrap() && read(&ram, m, &mut b).unwrap());
+                    assert!(a == b && a[1..] == data(m.time, m.len as usize));
+                }
+            }
+        }
+        assert!(!read(&ring, &old.unwrap(), &mut Vec::new()).unwrap());
+        store.settle();
+        assert!(store.slots() < 40, "{} cases", store.slots());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        drop((ring, store));
+        // Le fichier disparaît avec le tampon, dès que le fil d'écriture a fini.
+        let gone = (0..200).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::fs::read_dir(&dir).unwrap().count() == 0
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(gone, "tampon oublié sur le disque");
     }
 }

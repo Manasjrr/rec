@@ -10,6 +10,7 @@ pub enum Kind {
     Audio { bitrate: u32 },
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub enum VideoCodec {
     /// Bloc `avcC`.
     H264(Vec<u8>),
@@ -119,17 +120,57 @@ fn build(
     created: u64,
 ) -> Vec<u8> {
     let mut o = Vec::with_capacity(256 * 1024);
-    bx(&mut o, b"ftyp", |o| {
+    ftyp(&mut o);
+    moov(&mut o, tracks, chunks, offsets, wide, created);
+    // Taille sur 64 bits seulement si nécessaire.
+    if wide {
+        u32b(&mut o, 1);
+        o.extend(b"mdat");
+        u64b(&mut o, payload + 16);
+    } else {
+        u32b(&mut o, (payload + 8) as u32);
+        o.extend(b"mdat");
+    }
+    o
+}
+
+fn ftyp(o: &mut Vec<u8>) {
+    bx(o, b"ftyp", |o| {
         o.extend(b"isom");
         u32b(o, 0x200);
         o.extend(b"isomiso2mp41");
     });
+}
+
+/// Début d'un fichier dont la durée n'est pas encore connue ; l'index viendra à la fin.
+pub fn open_header() -> Vec<u8> {
+    let mut o = Vec::new();
+    ftyp(&mut o);
+    u32b(&mut o, 1);
+    o.extend(b"mdat");
+    u64b(&mut o, 0);
+    o
+}
+
+/// Termine un fichier commencé par `open_header` : les données vont jusqu'à `end`.
+pub fn close(f: &mut (impl Write + Seek), end: u64, tracks: &[Track], chunks: &[Chunk], offsets: &[u64], created: u64) -> io::Result<()> {
+    let head = open_header().len() as u64;
+    let mut o = Vec::new();
+    moov(&mut o, tracks, chunks, offsets, end > 0xF000_0000, created);
+    f.seek(SeekFrom::Start(end))?;
+    f.write_all(&o)?;
+    f.seek(SeekFrom::Start(head - 8))?;
+    f.write_all(&(end - head + 16).to_be_bytes())?;
+    f.flush()
+}
+
+fn moov(o: &mut Vec<u8>, tracks: &[Track], chunks: &[Chunk], offsets: &[u64], wide: bool, created: u64) {
     let secs = |t: &Track| {
         t.samples.iter().map(|s| s.duration as u64).sum::<u64>() as f64 / t.timescale as f64
     };
     let movie = |t: &Track| (secs(t) * MOVIE_TIMESCALE as f64).round() as u64;
     let created = created + 2_082_844_800; // 1904 -> 1970
-    bx(&mut o, b"moov", |o| {
+    bx(o, b"moov", |o| {
         bx(o, b"mvhd", |o| {
             u32b(o, 0x0100_0000);
             u64b(o, created);
@@ -214,16 +255,6 @@ fn build(
             });
         }
     });
-    // Taille sur 64 bits seulement si nécessaire.
-    if wide {
-        u32b(&mut o, 1);
-        o.extend(b"mdat");
-        u64b(&mut o, payload + 16);
-    } else {
-        u32b(&mut o, (payload + 8) as u32);
-        o.extend(b"mdat");
-    }
-    o
 }
 
 fn stbl(o: &mut Vec<u8>, t: &Track, chunks: &[(u32, u64)], wide: bool) {

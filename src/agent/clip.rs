@@ -1,8 +1,8 @@
 //! Sauvegarde d'un clip : simple copie des paquets, sans réencodage.
 use super::audio::{BITRATE, FRAME, RATE};
 use super::Shared;
-use crate::mp4::{self, Kind, Sample, Track, VideoCodec};
-use crate::ring::{Meta, Ring};
+use crate::mp4::{self, Kind, Sample, Track};
+use crate::ring::{self, Meta, Ring};
 use crate::win;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +21,16 @@ fn select(metas: &[Meta], from: i64, to: i64, max_gap: i64) -> Option<(usize, us
     Some((start, end))
 }
 
+/// Piste vidéo, sans ses images.
+pub fn video_kind(info: &super::VideoInfo) -> Kind {
+    Kind::Video { width: info.width, height: info.height, codec: info.codec.clone() }
+}
+
+/// Le son part au plus près du début de l'image : décalage maximal d'une demi-trame (11 ms).
+pub fn audio_from(video: i64, fps: i64) -> i64 {
+    video * RATE / fps - FRAME / 2
+}
+
 fn samples(metas: &[Meta], last: i64) -> Vec<Sample> {
     let next = metas.iter().skip(1).map(|m| m.time);
     metas
@@ -34,9 +44,9 @@ fn samples(metas: &[Meta], last: i64) -> Vec<Sample> {
         .collect()
 }
 
-pub fn file_path(root: &Path, game: &str, t: &win::LocalTime) -> PathBuf {
-    let dir = root.join(game).join(t.date());
-    let base = format!("{game}_{}_{}", t.date(), t.clock("-"));
+pub fn file_path(root: &Path, game: &str, date: &str, clock: &str) -> PathBuf {
+    let dir = root.join(game).join(date);
+    let base = format!("{game}_{date}_{clock}");
     (1..)
         .map(|i| dir.join(if i == 1 { format!("{base}.mp4") } else { format!("{base}_{i}.mp4") }))
         .find(|p| !p.exists())
@@ -73,15 +83,7 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
     let mut metas = vec![all[a..b].to_vec()];
     let (v0, v1) = (all[a].time, all[b - 1].time + 1);
     let mut tracks = vec![Track {
-        kind: Kind::Video {
-            width: info.width,
-            height: info.height,
-            codec: match &info.codec {
-                VideoCodec::H264(c) => VideoCodec::H264(c.clone()),
-                VideoCodec::Hevc(c) => VideoCodec::Hevc(c.clone()),
-                VideoCodec::Av1(c) => VideoCodec::Av1(c.clone()),
-            },
-        },
+        kind: video_kind(info),
         // Multiple de la cadence : durées exactes, sans dérive d'arrondi.
         timescale: sh.fps * 512,
         samples: samples(&metas[0], 1)
@@ -90,8 +92,7 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
             .collect(),
     }];
     for r in &sh.audio {
-        // Au plus proche du début de l'image : décalage maximal d'une demi-trame (11 ms).
-        let from = v0 * RATE / fps - FRAME / 2;
+        let from = audio_from(v0, fps);
         let m: Vec<_> = snap(r).into_iter().filter(|m| m.time >= from && m.time < v1 * RATE / fps).collect();
         if m.is_empty() {
             continue;
@@ -122,7 +123,7 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
             out.reserve(metas.iter().map(|m| m.len as usize).sum());
             for m in metas {
                 // Verrou bref, un paquet à la fois : la capture n'attend jamais.
-                if !rings[c.track].lock().unwrap().read(m, out) {
+                if !ring::read(rings[c.track], m, out)? {
                     return Err(io::Error::other("disque trop lent, début du clip déjà effacé"));
                 }
             }
@@ -142,6 +143,7 @@ pub fn save(sh: &Shared, end: i64, path: &Path) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mp4::VideoCodec;
 
     fn ring(times: &[(i64, bool)]) -> Vec<Meta> {
         let mut r = Ring::new(4096);

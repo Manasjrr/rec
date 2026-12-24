@@ -180,6 +180,7 @@ fn focus(p: &Painter, resp: &Response, r: Rect, radius: f32) {
 pub enum Kind {
     Gold,
     Quiet,
+    Ember,
 }
 
 pub fn button(ui: &mut egui::Ui, s: &str, kind: Kind, on: bool) -> Response {
@@ -192,6 +193,11 @@ pub fn button(ui: &mut egui::Ui, s: &str, kind: Kind, on: bool) -> Response {
             glow(p, r.center(), r.width() * 0.75, GOLD, 0.10 + 0.14 * h);
             p.rect_filled(r, 19.0, lerp_color(GOLD, Color32::WHITE, 0.28 * h));
             Color32::from_rgb(34, 24, 8)
+        }
+        (Kind::Ember, true) => {
+            glow(p, r.center(), r.width() * 0.75, EMBER, 0.12 + 0.14 * h);
+            p.rect_filled(r, 19.0, lerp_color(EMBER, Color32::WHITE, 0.2 * h));
+            Color32::from_rgb(30, 8, 4)
         }
         (_, on) => {
             p.rect_filled(r, 19.0, veil((26.0 * h) as u8));
@@ -244,6 +250,22 @@ pub fn choice(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
     p.galley_with_override_text_color(r.center() - g.size() / 2.0, g, if on { GOLD } else { lerp_color(SOFT, BONE, h) });
     focus(p, &resp, r, 5.0);
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
+/// Point d'interrogation qui ouvre une bulle d'aide, au survol ou au clavier.
+pub fn help(ui: &mut egui::Ui, name: &str, bubble: impl FnOnce(&mut egui::Ui)) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    let on = resp.hovered() || resp.has_focus();
+    let h = ui.ctx().animate_bool_with_time(resp.id, on, 0.12);
+    let p = ui.painter();
+    let col = lerp_color(SOFT, GOLD, h);
+    p.circle(r.center(), 10.0, veil((22.0 * h) as u8), Stroke::new(1.0, alpha(col, 0.8)));
+    p.text(r.center() + vec2(0.0, -0.5), Align2::CENTER_CENTER, "?", medium(14.5), col);
+    focus(p, &resp, r.shrink(2.0), 10.0);
+    if on {
+        resp.show_tooltip_ui(bubble);
+    }
 }
 
 /// Interrupteur avec son nom et ce qu'il change ; toute la ligne se clique.

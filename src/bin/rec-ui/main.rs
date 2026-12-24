@@ -7,7 +7,7 @@ mod settings;
 use eframe::egui::{self, *};
 use look::*;
 use rec::agent::{output_size, MicMeter, AUDIO_BITRATE};
-use rec::config::{Codec, Config, Hotkey, Mic};
+use rec::config::{Buffer, Codec, Config, Hotkey, Mic};
 use rec::library::{self, Clip, Scanner};
 use rec::{ipc, win};
 use std::collections::{BTreeMap, HashMap};
@@ -77,7 +77,8 @@ struct Ui {
     status: Option<ipc::Status>,
     next_poll: Instant,
     next_scan: Instant,
-    capture_key: Option<bool>,
+    /// Raccourci attendu : celui des films ou des clips, puis si l'attente a commencé.
+    capture_key: Option<(bool, bool)>,
     ear: Ear,
     /// Choix de dossier en cours.
     picking: Option<Receiver<Option<PathBuf>>>,
@@ -136,14 +137,29 @@ fn size_text(b: u64) -> String {
     }
 }
 
+/// Part d'un tout, en pour cent.
+fn percent(part: u64, all: u64) -> String {
+    match part as f64 * 100.0 / all.max(1) as f64 {
+        _ if part == 0 => "0 %".into(),
+        p if p < 1.0 => "moins de 1 %".into(),
+        p if p < 9.95 => format!("{p:.1} %").replace('.', ",").replace(",0 ", " "),
+        p => format!("{p:.0} %"),
+    }
+}
+
 fn duration_text(s: f64) -> String {
     let s = s.round() as u64;
-    format!("{}:{:02}", s / 60, s % 60)
+    match s / 3600 {
+        0 => format!("{}:{:02}", s / 60, s % 60),
+        h => format!("{h}:{:02}:{:02}", s / 60 % 60, s % 60),
+    }
 }
 
 fn duration_long(s: u32) -> String {
     match (s / 60, s % 60) {
         (0, s) => format!("{s} s"),
+        (m, _) if m >= 60 && m % 60 == 0 => format!("{} h", m / 60),
+        (m, _) if m >= 60 => format!("{} h {:02} min", m / 60, m % 60),
         (m, 0) => format!("{m} min"),
         (m, s) => format!("{m} min {s:02} s"),
     }
@@ -284,7 +300,12 @@ impl Ui {
     fn poll(&mut self, ctx: &Context) {
         let t = Instant::now();
         if t >= self.next_poll {
+            let film = |s: Option<ipc::Status>| s.is_some_and(|s| s.film_s.is_some());
+            let was = film(self.status);
             self.status = ipc::status();
+            if was && !film(self.status) {
+                self.next_scan = t;
+            }
             self.next_poll = t + Duration::from_secs(1);
         }
         if t >= self.next_scan {
@@ -402,7 +423,11 @@ impl Ui {
 
         if self.tab == Tab::Settings && self.draft != self.saved {
             let restart = !self.draft.same_capture(&self.saved);
-            let t = if restart { "En appliquant, la mémoire repart de zéro." } else { "Des changements attendent." };
+            let t = match (restart, self.status.is_some_and(|s| s.film_s.is_some())) {
+                (true, true) => "En appliquant, le film s'arrête et la mémoire repart de zéro.",
+                (true, false) => "En appliquant, la mémoire repart de zéro.",
+                _ => "Des changements attendent.",
+            };
             p.text(inner.left_center(), Align2::LEFT_CENTER, t, text(16.0), if restart { GOLD } else { SOFT });
             ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
                 if button(ui, "Appliquer", Kind::Gold, true).clicked() {
@@ -416,16 +441,22 @@ impl Ui {
         }
 
         let (live, paused) = self.status.map_or((false, false), |s| (s.recording, s.paused));
+        let film = self.status.and_then(|s| s.film_s);
         let head = match self.status {
-            None => "À l'arrêt",
-            Some(_) if paused => "En pause",
-            Some(_) if live => "Enregistre",
-            Some(_) => "Démarre…",
+            None => "À l'arrêt".into(),
+            _ if film.is_some() => format!("Filme  {}", duration_text(film.unwrap_or(0) as f64)),
+            Some(_) if paused => "En pause".into(),
+            Some(_) if live => "Prêt".into(),
+            Some(_) => "Démarre…".into(),
         };
         ui.scope_builder(layout(Layout::left_to_right(Align::Center)), |ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
             let stopped = self.status.is_none();
-            let b = round(ui, 40.0, |p, c, col| {
+            if film.is_some() {
+                let (r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+                glow(ui.painter(), r.center(), 24.0, EMBER, 0.6);
+                ui.painter().circle_filled(r.center(), 7.0, EMBER);
+            } else if round(ui, 40.0, |p, c, col| {
                 if stopped || paused {
                     play(p, c + vec2(1.0, 0.0), 11.0, col);
                 } else {
@@ -433,9 +464,10 @@ impl Ui {
                         p.rect_filled(Rect::from_center_size(c + vec2(dx, 0.0), vec2(3.0, 12.0)), 0.5, col);
                     }
                 }
-            });
-            let tip = if stopped { "Démarrer" } else if paused { "Reprendre" } else { "Mettre en pause" };
-            if b.on_hover_text(tip).clicked() {
+            })
+            .on_hover_text(if stopped { "Démarrer" } else if paused { "Reprendre" } else { "Mettre en pause" })
+            .clicked()
+            {
                 if stopped {
                     let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec.exe");
                     if std::process::Command::new(exe).arg("--agent").spawn().is_err() {
@@ -451,7 +483,7 @@ impl Ui {
             let p = ui.painter();
             if live {
                 let voice = if self.saved.mic == Mic::Off { "Sans ton micro" } else { "Avec ton micro" };
-                p.text(r.left_center() - vec2(0.0, 10.0), Align2::LEFT_CENTER, head, medium(16.0), BONE);
+                p.text(r.left_center() - vec2(0.0, 10.0), Align2::LEFT_CENTER, head, medium(16.0), if film.is_some() { EMBER } else { BONE });
                 let col = if resp.hovered() { BONE } else { SOFT };
                 p.text(r.left_center() + vec2(0.0, 11.0), Align2::LEFT_CENTER, voice, text(14.0), col);
                 if resp.has_focus() {
@@ -476,13 +508,27 @@ impl Ui {
                 self.next_scan = Instant::now() + Duration::from_millis(900);
             }
         });
-        if live {
+        if live && inner.width() > 900.0 {
             let keys = hotkey_text(self.saved.hotkey);
             let p = ui.painter();
             let ghost = keycaps(&p.with_clip_rect(Rect::NOTHING), Pos2::ZERO, &keys, 12.5, SOFT);
             right -= ghost.width() + 16.0;
             keycaps(p, pos2(right, inner.center().y), &keys, 12.5, SOFT);
         }
+        let left_of = Rect::from_min_max(inner.min, pos2(right - 18.0, inner.max.y));
+        ui.scope_builder(UiBuilder::new().max_rect(left_of).layout(Layout::right_to_left(Align::Center)), |ui| {
+            let (t, kind) = if film.is_some() { ("Arrêter le film", Kind::Ember) } else { ("Filmer l'écran", Kind::Quiet) };
+            let b = button(ui, t, kind, self.status.is_some());
+            right = b.rect.left();
+            let tip = format!(
+                "Garde tout, du début à la fin : une partie entière, un tuto…\nUn premier appui commence, un second arrête : {}",
+                hotkey_text(self.saved.film_hotkey)
+            );
+            if b.on_hover_text(tip).clicked() {
+                ipc::send(ipc::FILM);
+                self.next_poll = Instant::now() + Duration::from_millis(300);
+            }
+        });
 
         let (a, b) = (r.left() + SIDE + 26.0, right - 34.0);
         if b - a < 90.0 {
@@ -492,10 +538,11 @@ impl Ui {
         let held = self.status.map_or(0, |s| s.buffered_s).min(self.saved.duration_s);
         let p = ui.painter();
         memory_thread(p, track, held as f32 / self.saved.duration_s as f32, paused, live);
+        let place = if self.saved.buffer == Buffer::Disk { "gardées" } else { "en mémoire" };
         let (t, col) = match &self.message {
             Some((m, _)) => (m.clone(), GOLD),
-            None if live && held >= self.saved.duration_s => (format!("Les {} sont en mémoire", last_words(self.saved.duration_s)), BONE),
-            None if live => (format!("{} en mémoire sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
+            None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
+            None if live => (format!("{} {place} sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
             None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),
             None if self.status.is_none() => ("Appuie sur lecture pour démarrer l'enregistrement".into(), SOFT),
             None => (String::new(), SOFT),
@@ -504,7 +551,7 @@ impl Ui {
     }
 
     fn capture_hotkey(&mut self, ctx: &Context) {
-        let Some(armed) = self.capture_key else { return };
+        let Some((film, armed)) = self.capture_key else { return };
         ctx.request_repaint_after(Duration::from_millis(16));
         if !ctx.input(|i| i.focused) {
             self.capture_key = None;
@@ -514,7 +561,7 @@ impl Ui {
         if !armed {
             // Attend que les touches déjà enfoncées soient relâchées.
             if key.is_none() {
-                self.capture_key = Some(true);
+                self.capture_key = Some((film, true));
             }
             return;
         }
@@ -522,8 +569,12 @@ impl Ui {
             Some(0x1B) => self.capture_key = None,
             Some(vk) => {
                 let h = Hotkey { mods, vk };
-                if acceptable(h) {
-                    self.draft.hotkey = h;
+                let d = &mut self.draft;
+                let (mine, other) = if film { (&mut d.film_hotkey, d.hotkey) } else { (&mut d.hotkey, d.film_hotkey) };
+                if h == other {
+                    self.say("Ce raccourci sert déjà à l'autre action");
+                } else if acceptable(h) {
+                    *mine = h;
                 } else {
                     self.say("Ajoute Ctrl ou Alt à cette touche, sinon tu ne pourras plus l'écrire");
                 }
