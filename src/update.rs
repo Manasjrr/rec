@@ -3,6 +3,7 @@
 use crate::win::{log, wide};
 use crate::{ipc, win};
 use serde::Deserialize;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
@@ -71,8 +72,8 @@ fn numbers(v: &str) -> Option<[u32; 3]> {
 /// Version proposée par la réponse de GitHub, si elle est plus récente et complète.
 fn parse(json: &[u8], current: &str, files: &str) -> Result<Option<Release>, String> {
     let a: Answer = serde_json::from_slice(json).map_err(|_| "réponse de GitHub illisible")?;
-    let newer = numbers(&a.tag_name).ok_or("numéro de version illisible")? > numbers(current).unwrap_or_default();
-    if !newer {
+    let read = |v| numbers(v).ok_or("numéro de version illisible");
+    if read(&a.tag_name)? <= read(current)? {
         return Ok(None);
     }
     let find = |name: &'static str| {
@@ -180,7 +181,10 @@ pub fn download(r: &Release, mut progress: impl FnMut(u32)) -> Result<(), String
         if d.len() as u64 != f.size || sha256(&d) != f.sha256 {
             return Err("Le fichier reçu est abîmé. Rien n'a été changé, réessaie.".into());
         }
-        std::fs::write(folder().join(format!("{}.nouveau", f.name)), d).map_err(refused)?;
+        // Sur le disque pour de bon avant l'échange : une coupure de courant ne doit pas
+        // laisser un programme vide.
+        let mut o = std::fs::File::create(folder().join(format!("{}.nouveau", f.name))).map_err(refused)?;
+        o.write_all(&d).and_then(|_| o.sync_all()).map_err(refused)?;
         before += f.size;
     }
     Ok(())
@@ -191,6 +195,33 @@ fn refused(e: std::io::Error) -> String {
     "Windows refuse d'écrire dans le dossier de rec. Installe la nouvelle version à la main.".into()
 }
 
+/// Renomme, en laissant une seconde à l'antivirus qui examine un fichier tout neuf.
+fn rename(from: PathBuf, to: PathBuf) -> std::io::Result<()> {
+    let mut tries = 0;
+    loop {
+        match std::fs::rename(&from, &to) {
+            Err(e) if tries < 10 && e.kind() != std::io::ErrorKind::NotFound => tries += 1,
+            r => return r,
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Une coupure pendant l'échange a pu laisser un programme sous son nom de côté.
+pub fn repair() {
+    repair_in(&folder());
+}
+
+fn repair_in(dir: &Path) {
+    for n in NAMES {
+        let (exe, old) = (dir.join(n), dir.join(format!("{n}.ancien")));
+        if !exe.exists() && old.exists() {
+            log(format!("{n} remis en place après une mise à jour interrompue"));
+            let _ = rename(old, exe);
+        }
+    }
+}
+
 /// Met les nouveaux programmes en place. Windows laisse renommer un programme ouvert, mais
 /// pas le remplacer : les anciens sont mis de côté, et remis au moindre problème.
 fn swap(dir: &Path) -> std::io::Result<()> {
@@ -199,14 +230,16 @@ fn swap(dir: &Path) -> std::io::Result<()> {
     let r = NAMES.iter().try_for_each(|n| {
         let _ = std::fs::remove_file(at(n, ".ancien"));
         if at(n, "").exists() {
-            std::fs::rename(at(n, ""), at(n, ".ancien"))?;
+            rename(at(n, ""), at(n, ".ancien"))?;
         }
         done.push(n);
-        std::fs::rename(at(n, ".nouveau"), at(n, ""))
+        rename(at(n, ".nouveau"), at(n, ""))
     });
     if r.is_err() {
         for n in done {
-            let _ = std::fs::rename(at(n, ".ancien"), at(n, ""));
+            if let Err(e) = rename(at(n, ".ancien"), at(n, "")) {
+                log(format!("mise à jour : {n} non remis en place : {e}"));
+            }
         }
     }
     r
@@ -217,28 +250,34 @@ pub fn install() -> Result<(), String> {
     if ipc::status().is_some_and(|s| s.film_s.is_some()) {
         return Err("Arrête d'abord l'enregistrement en cours.".into());
     }
+    let paused = ipc::status().is_some_and(|s| s.paused);
     let running = ipc::agent();
     if let Some(h) = running {
-        // Un clip en cours d'écriture est terminé avant l'arrêt.
-        let stopped = unsafe {
+        unsafe {
             let mut pid = 0;
             GetWindowThreadProcessId(h, Some(&mut pid));
-            let p = OpenProcess(PROCESS_SYNCHRONIZE, false, pid);
-            ipc::send(ipc::QUIT);
-            p.is_ok_and(|p| {
-                let r = WaitForSingleObject(p, 30_000);
-                let _ = CloseHandle(p);
-                r == WAIT_OBJECT_0
-            })
-        };
-        if !stopped {
-            return Err("rec ne s'est pas arrêté à temps. Réessaie.".into());
+            const ADMIN: &str = "rec tourne en administrateur. Quitte-le depuis son icône près de l'horloge, puis réessaie.";
+            let p = OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map_err(|_| ADMIN)?;
+            // Un clip en cours d'écriture est terminé avant l'arrêt : une heure de vidéo sur
+            // un disque lent demande plusieurs minutes, et l'arrêt ne s'annule pas.
+            let sent = ipc::send(ipc::QUIT);
+            let stopped = sent && WaitForSingleObject(p, 600_000) == WAIT_OBJECT_0;
+            let _ = CloseHandle(p);
+            if !sent {
+                return Err(ADMIN.into());
+            }
+            if !stopped {
+                return Err("rec ne s'est pas arrêté à temps. Réessaie.".into());
+            }
         }
     }
     let r = swap(&folder()).map_err(refused);
     if running.is_some() {
         // Relancé même après un échec : c'est alors l'ancien, toujours en place.
         let _ = std::process::Command::new(folder().join(NAMES[0])).arg("--agent").spawn();
+        if paused {
+            pause_again();
+        }
     }
     if r.is_ok() {
         win::log("mise à jour installée");
@@ -246,11 +285,31 @@ pub fn install() -> Result<(), String> {
     r
 }
 
+/// rec était en pause avant la mise à jour : il le reste.
+fn pause_again() {
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        if let Some(s) = ipc::status() {
+            if !s.paused {
+                ipc::send(ipc::TOGGLE_PAUSE);
+            }
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Efface les restes d'une mise à jour. L'ancienne fenêtre peut mettre un instant à se fermer.
 pub fn clean() {
-    let left: Vec<_> = NAMES.iter().flat_map(|n| [".ancien", ".nouveau"].map(|e| folder().join(format!("{n}{e}")))).collect();
+    repair();
+    let at = |n: &str, end: &str| folder().join(format!("{n}{end}"));
+    for n in NAMES {
+        let _ = std::fs::remove_file(at(n, ".nouveau"));
+    }
+    // L'ancien programme reste tant que le nouveau n'est pas en place.
+    let left = || NAMES.iter().filter(|n| at(n, "").exists()).map(|n| at(n, ".ancien")).filter(|p| p.exists() && std::fs::remove_file(p).is_err()).count();
     let until = Instant::now() + Duration::from_secs(20);
-    while left.iter().filter(|p| p.exists() && std::fs::remove_file(p).is_err()).count() > 0 && Instant::now() < until {
+    while left() > 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(500));
     }
 }
@@ -313,6 +372,10 @@ mod tests {
         swap(&d).unwrap();
         assert_eq!((read("rec.exe"), read("rec-ui.exe")), ("neuf".into(), "neuf".into()));
         assert_eq!(read("rec.exe.ancien"), "vieux");
+        // Coupure entre deux renommages : le programme mis de côté revient, l'autre ne bouge pas.
+        std::fs::remove_file(d.join("rec.exe")).unwrap();
+        repair_in(&d);
+        assert_eq!((read("rec.exe"), read("rec-ui.exe")), ("vieux".into(), "neuf".into()));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

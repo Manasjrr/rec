@@ -170,7 +170,7 @@ pub fn line(p: &Painter, at: Pos2, align: Align2, s: &str, font: FontId, col: Co
     r
 }
 
-fn focus(p: &Painter, resp: &Response, r: Rect, radius: f32) {
+pub fn focus(p: &Painter, resp: &Response, r: Rect, radius: f32) {
     if resp.has_focus() {
         p.rect_stroke(r.expand(3.0), radius + 3.0, Stroke::new(1.5, BONE), StrokeKind::Outside);
     }

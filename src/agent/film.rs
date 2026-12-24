@@ -3,7 +3,7 @@
 //! Rien n'est encodé en plus : les paquets sont recopiés depuis les tampons des clips,
 //! qui donnent aussi le temps d'absorber un disque lent. L'index du MP4 s'écrit à la fin ;
 //! un journal à côté permet de terminer le film après un plantage.
-use super::audio::{BITRATE, FRAME, RATE};
+use super::audio::{self, BITRATE, FRAME, RATE};
 use super::clip::{audio_from, video_kind, Place};
 use super::{Shared, VideoInfo};
 use crate::mp4::{self, Chunk, Kind, Sample, Track, VideoCodec};
@@ -12,6 +12,7 @@ use crate::win::{self, now};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
+use std::os::windows::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -24,6 +25,8 @@ const KEEP_FREE: u64 = 1 << 30;
 const LONGEST: i64 = 24 * 3600;
 const PREFIX: &str = "rec-film-";
 const KEY: u32 = 1 << 31;
+/// Dans le journal, annonce le nom du jeu au lieu d'un groupe de paquets.
+const GAME: u32 = u32::MAX;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum End {
@@ -69,6 +72,14 @@ impl Index {
         self.offsets.push(self.end);
         self.end += packets.iter().map(|p| (p.1 & !KEY) as u64).sum::<u64>();
         self.packets[track].extend(packets);
+    }
+
+    /// Oublie le dernier groupe.
+    fn drop_last(&mut self) {
+        if let (Some(c), Some(at)) = (self.chunks.pop(), self.offsets.pop()) {
+            self.packets[c.track].truncate(c.first);
+            self.end = at;
+        }
     }
 
     /// Écrit l'index du MP4 et rend la durée du film.
@@ -124,10 +135,33 @@ impl Files {
         let tmp = root.join(format!("{PREFIX}{}_{}-{}.tmp", head.date, head.clock, now()));
         let mut data = BufWriter::with_capacity(1 << 20, File::create_new(&tmp)?);
         data.write_all(&mp4::open_header())?;
-        let mut log = BufWriter::new(File::create_new(journal(&tmp))?);
-        log.write_all(&serde_json::to_vec(&head)?)?;
-        log.write_all(b"\n")?;
-        Ok(Self { data, log, tmp, index: Index::new(tracks), head })
+        let start = || -> io::Result<BufWriter<File>> {
+            let mut log = BufWriter::new(File::create_new(journal(&tmp))?);
+            log.write_all(&serde_json::to_vec(&head)?)?;
+            log.write_all(b"\n")?;
+            log.flush()?;
+            Ok(log)
+        };
+        match start() {
+            Ok(log) => Ok(Self { data, log, tmp, index: Index::new(tracks), head }),
+            Err(e) => {
+                drop(data);
+                discard(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Le jeu le plus présent a changé : le journal le sait aussi, en cas de plantage.
+    fn set_game(&mut self, name: String) -> io::Result<()> {
+        if self.head.game != name {
+            for v in [GAME, name.len() as u32] {
+                self.log.write_all(&v.to_le_bytes())?;
+            }
+            self.log.write_all(name.as_bytes())?;
+            self.head.game = name;
+        }
+        Ok(())
     }
 
     fn write(&mut self, track: usize, packets: &[(u32, u32)], bytes: &[u8]) -> io::Result<()> {
@@ -158,14 +192,18 @@ impl Files {
         drop(self.log);
         if self.index.packets[0].is_empty() {
             drop(f);
-            let _ = std::fs::remove_file(&self.tmp);
-            let _ = std::fs::remove_file(journal(&self.tmp));
+            discard(&self.tmp);
             return Err(io::Error::other("aucune image"));
         }
         let s = self.index.close(&mut f, &self.head)?;
         drop(f);
         Ok((place(root, &self.tmp, &self.head)?, s))
     }
+}
+
+fn discard(tmp: &Path) {
+    let _ = std::fs::remove_file(tmp);
+    let _ = std::fs::remove_file(journal(tmp));
 }
 
 /// Range un film terminé avec les clips du même jeu.
@@ -178,20 +216,36 @@ fn place(root: &Path, tmp: &Path, h: &Head) -> io::Result<PathBuf> {
 
 /// Termine un film interrompu par un plantage ou une coupure de courant.
 pub fn repair(root: &Path, tmp: &Path) -> io::Result<(PathBuf, f64)> {
-    let mut log = BufReader::new(File::open(journal(tmp))?);
-    let mut line = Vec::new();
-    log.read_until(b'\n', &mut line)?;
-    let head: Head = serde_json::from_slice(&line)?;
+    let begin = || -> io::Result<(BufReader<File>, Head)> {
+        let mut log = BufReader::new(File::open(journal(tmp))?);
+        let mut line = Vec::new();
+        log.read_until(b'\n', &mut line)?;
+        Ok((log, serde_json::from_slice(&line)?))
+    };
+    let (mut log, mut head) = begin().inspect_err(|_| {
+        // Sans une seule image, ce n'est qu'un reste : inutile d'en reparler à chaque lancement.
+        if std::fs::metadata(tmp).is_ok_and(|m| m.len() <= mp4::open_header().len() as u64) {
+            discard(tmp);
+        }
+    })?;
     let mut f = File::options().read(true).write(true).open(tmp)?;
     let size = f.metadata()?.len();
     let mut index = Index::new(head.tracks);
-    let mut word = || {
+    let word = |log: &mut BufReader<File>| {
         let mut b = [0; 4];
         log.read_exact(&mut b).ok().map(|_| u32::from_le_bytes(b))
     };
     // S'arrête au premier groupe incomplet.
-    while let (Some(track), Some(n)) = (word(), word()) {
-        let packets: Option<Vec<_>> = (0..n).map(|_| Some((word()?, word()?))).collect();
+    while let (Some(track), Some(n)) = (word(&mut log), word(&mut log)) {
+        if track == GAME {
+            let mut name = vec![0; n.min(1024) as usize];
+            match log.read_exact(&mut name).ok().and_then(|_| String::from_utf8(name).ok()) {
+                Some(name) => head.game = name,
+                None => break,
+            }
+            continue;
+        }
+        let packets: Option<Vec<_>> = (0..n).map(|_| Some((word(&mut log)?, word(&mut log)?))).collect();
         let Some(p) = packets.filter(|_| (track as usize) < head.tracks && n > 0) else { break };
         let rising = p.windows(2).all(|w| w[0].0 < w[1].0)
             && index.packets[track as usize].last().is_none_or(|l| l.0 < p[0].0);
@@ -200,11 +254,16 @@ pub fn repair(root: &Path, tmp: &Path) -> io::Result<(PathBuf, f64)> {
         }
         index.add(track as usize, &p);
     }
+    // Courant coupé : la fin du fichier peut n'être que des zéros, alors qu'aucun paquet ne
+    // commence ainsi.
+    let mut b = [0; 4];
+    while index.offsets.last().is_some_and(|at| f.seek_read(&mut b, *at).is_ok_and(|n| n == 4 && b == [0; 4])) {
+        index.drop_last();
+    }
     if index.packets[0].is_empty() {
         // Coupé avant la première image : il n'y a rien à récupérer.
         drop((f, log));
-        let _ = std::fs::remove_file(tmp);
-        let _ = std::fs::remove_file(journal(tmp));
+        discard(tmp);
         return Err(io::Error::other("aucune image"));
     }
     f.set_len(index.end)?;
@@ -213,10 +272,11 @@ pub fn repair(root: &Path, tmp: &Path) -> io::Result<(PathBuf, f64)> {
     Ok((place(root, tmp, &head)?, s))
 }
 
-/// Films restés en plan. À appeler avant d'en commencer un, qui serait pris pour l'un d'eux.
-pub fn leftovers(root: &Path) -> Vec<PathBuf> {
+/// Films restés en plan, commencés avant l'instant `before`.
+pub fn leftovers(root: &Path, before: std::time::SystemTime) -> Vec<PathBuf> {
     let all = std::fs::read_dir(root).into_iter().flatten().flatten();
     all.filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".tmp")))
+        .filter(|f| f.metadata().and_then(|m| m.created()).is_ok_and(|t| t < before))
         .map(|f| f.path())
         .collect()
 }
@@ -235,7 +295,7 @@ fn pull(track: usize, ring: &Mutex<Ring>, c: &mut Cursor, to: i64, out: &mut Fil
     let (mut bytes, mut list) = (Vec::new(), Vec::new());
     for m in &fresh {
         // Après un trou, l'image reste figée jusqu'à la prochaine image clé.
-        if c.zero.is_some() && !m.follows(c.at) && !m.key {
+        if !m.follows(c.at) && !m.key {
             continue;
         }
         if !ring::read(ring, m, &mut bytes)? {
@@ -334,11 +394,15 @@ fn run(sh: &Shared, since: i64, stop: &AtomicI64, game: &Mutex<String>, root: &P
     let info = sh.video_info.get().unwrap();
     let mut out = Files::create(root, info, sh.fps, 1 + sh.audio.len(), game.lock().unwrap().clone())?;
     let tmp = out.tmp.clone();
-    match follow(sh, from, stop, root, &mut out) {
+    match follow(sh, from, stop, game, root, &mut out) {
         Ok(e) => {
             *end = e;
             out.head.game = game.lock().unwrap().clone();
-            out.finish(root)
+            // Index ou renommage refusé : les données et leur journal, eux, sont complets.
+            out.finish(root).or_else(|e| {
+                *end = End::Broken;
+                repair(root, &tmp).map_err(|_| e)
+            })
         }
         Err(e) => {
             // Ce qui est déjà écrit est gardé, comme après un plantage.
@@ -350,19 +414,23 @@ fn run(sh: &Shared, since: i64, stop: &AtomicI64, game: &Mutex<String>, root: &P
 }
 
 /// Recopie les tampons dans le film, à partir de l'image `from`, jusqu'à son arrêt.
-fn follow(sh: &Shared, from: Meta, stop: &AtomicI64, root: &Path, out: &mut Files) -> io::Result<End> {
+fn follow(sh: &Shared, from: Meta, stop: &AtomicI64, game: &Mutex<String>, root: &Path, out: &mut Files) -> io::Result<End> {
     let fps = sh.fps as i64;
     let mut video = Cursor { at: from.end() - from.len as u64, zero: None };
-    let sound = audio_from(from.time, fps);
     let mut audio: Vec<Cursor> = sh.audio.iter().map(|_| Cursor { at: 0, zero: None }).collect();
     for n in 1u32.. {
         let (asked, dead) = (stop.load(Relaxed) != 0, sh.stop.load(Relaxed));
         if asked && !dead {
             // Laisse au son le temps de rattraper l'instant de l'appui.
             std::thread::sleep(Duration::from_millis(250));
+            audio::wait_for(sh, stop.load(Relaxed));
         }
+        let name = game.lock().unwrap().clone();
+        out.set_game(name)?;
         let last = if asked { (stop.load(Relaxed) - sh.t0) * fps / 10_000_000 + 1 } else { i64::MAX };
         pull(0, &sh.video, &mut video, last, out)?;
+        // Première image écrite, qui n'est pas `from` si le disque a trop tardé.
+        let sound = audio_from(video.zero.unwrap_or(from.time), fps);
         // Le son ne dépasse pas l'image déjà écrite, pour que les deux finissent ensemble.
         let seen = out.index.packets[0].last().map_or(0, |p| video.zero.unwrap_or(0) + p.0 as i64 + 1);
         for (i, r) in sh.audio.iter().enumerate() {
@@ -438,6 +506,11 @@ mod tests {
             f.write(0, &v, &[k as u8; 210]).unwrap();
             f.write(1, &[(k * 1024, 5 | KEY)], &[k as u8; 5]).unwrap();
         }
+        f.set_game("Autre jeu".into()).unwrap();
+        // Groupes annoncés, mais jamais arrivés jusqu'au disque.
+        f.write(0, &[(600, 50 | KEY)], &[0; 50]).unwrap();
+        f.write(1, &[(20 * 1024, 5 | KEY)], &[0; 5]).unwrap();
+        f.write(0, &[(601, 50)], &[9; 50]).unwrap();
         f.flush().unwrap();
         let tmp = f.tmp.clone();
         drop(f);
@@ -445,11 +518,27 @@ mod tests {
         let log = std::fs::read(journal(&tmp)).unwrap();
         std::fs::write(journal(&tmp), &log[..log.len() - 9]).unwrap();
         File::options().append(true).open(&tmp).unwrap().write_all(&[0; 99]).unwrap();
-        assert_eq!(leftovers(&root), [tmp.clone()]);
+        let later = std::time::SystemTime::now() + Duration::from_secs(9);
+        assert!(leftovers(&root, std::time::SystemTime::UNIX_EPOCH).is_empty(), "film en cours pris pour un reste");
+        assert_eq!(leftovers(&root, later), [tmp.clone()]);
         let (path, s) = repair(&root, &tmp).unwrap();
         assert_eq!(s, 10.0);
         assert_eq!(mp4::read_duration(&path).unwrap(), 10.0);
-        assert!(leftovers(&root).is_empty() && count(&root) == 0);
+        assert!(path.starts_with(root.join("Autre jeu")));
+        assert!(leftovers(&root, later).is_empty() && count(&root) == 0);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn reste_sans_journal() {
+        let root = dir("reste");
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp = root.join("rec-film-x.tmp");
+        std::fs::write(&tmp, b"").unwrap();
+        assert!(repair(&root, &tmp).is_err() && !tmp.exists());
+        // Des données sans journal ne sont pas à nous de les effacer.
+        std::fs::write(&tmp, [7; 5000]).unwrap();
+        assert!(repair(&root, &tmp).is_err() && tmp.exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 

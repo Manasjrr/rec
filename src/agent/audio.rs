@@ -23,6 +23,10 @@ const POLL: Duration = Duration::from_millis(40);
 const LATENESS: i64 = RATE / 10;
 /// Écart d'horloge toléré avant de recaler.
 const DRIFT: i64 = RATE / 50;
+/// Écart moyen, en échantillons, à partir duquel la file est retouchée : 2 ms.
+const NUDGE: f32 = 96.0;
+/// Trou le plus long comblé par du silence quand le son reprend après une panne.
+const HOLE: i64 = RATE * 60;
 
 fn index(t0: i64, t: i64) -> i64 {
     (t - t0) * RATE / 10_000_000
@@ -35,28 +39,73 @@ fn plausible(at: Option<i64>, t: i64) -> Option<i64> {
 }
 
 /// File d'échantillons stéréo continue, repérée par l'indice de son premier élément.
+#[derive(Default)]
 struct Timeline {
     base: i64,
     data: VecDeque<f32>,
+    /// Paquets de suite arrivés entièrement en retard, et correction qui en découle.
+    late: u32,
+    shift: i64,
+    /// Avance moyenne de la source sur la file, en échantillons, et paquets à laisser
+    /// passer avant la prochaine retouche.
+    lag: f32,
+    wait: u32,
 }
 
 impl Timeline {
+    fn starting(base: i64) -> Self {
+        Self { base, ..Default::default() }
+    }
+
     fn end(&self) -> i64 {
         self.base + self.data.len() as i64 / 2
+    }
+
+    /// Nouveau périphérique : son horloge n'a rien à voir avec la précédente.
+    fn reset(&mut self) {
+        (self.late, self.shift, self.lag, self.wait) = (0, 0, 0.0, 0);
     }
 
     /// Place un paquet ; `None` pour du silence.
     fn place(&mut self, at: Option<i64>, frames: i64, samples: Option<&[f32]>) {
         let mut skip = 0;
         if let Some(at) = at {
-            let delta = at - self.end();
+            let mut delta = at + self.shift - self.end();
+            // Certains pilotes datent tout trop tôt : sans cela, chaque paquet serait jeté.
+            self.late = if delta + frames <= -DRIFT { self.late + 1 } else { 0 };
+            if self.late >= 20 {
+                self.shift -= delta;
+                (self.late, delta) = (0, 0);
+            }
             if delta > DRIFT {
-                self.silence_to(at);
+                self.silence_to(at + self.shift);
+                self.lag = 0.0;
             } else if delta < -DRIFT {
                 skip = (-delta).min(frames);
+                self.lag = 0.0;
+            } else {
+                self.lag += (delta as f32 - self.lag) / 64.0;
             }
         }
+        self.wait = self.wait.saturating_sub(1);
         match samples {
+            // L'horloge d'une carte son s'écarte peu à peu de celle du PC. Un échantillon
+            // de plus ou de moins de temps en temps ne s'entend pas ; attendre que l'écart
+            // demande un vrai saut, si.
+            Some(s) if skip == 0 && frames > 2 && self.wait == 0 && self.lag.abs() > NUDGE => {
+                let i = flattest(s);
+                self.wait = 8;
+                if self.lag > 0.0 {
+                    self.data.extend(&s[..2 * i]);
+                    self.data.extend([(s[2 * i - 2] + s[2 * i]) / 2.0, (s[2 * i - 1] + s[2 * i + 1]) / 2.0]);
+                    self.data.extend(&s[2 * i..]);
+                    self.lag -= 1.0;
+                } else {
+                    self.data.extend(&s[..2 * i]);
+                    self.data.extend(&s[2 * i + 2..]);
+                    self.lag += 1.0;
+                }
+            }
             Some(s) => self.data.extend(&s[skip as usize * 2..]),
             None => self.silence_to(self.end() + frames - skip),
         }
@@ -77,6 +126,12 @@ impl Timeline {
         self.data.drain(..mix.len());
         self.base += mix.len() as i64 / 2;
     }
+}
+
+/// Échantillon stéréo le plus proche de ses deux voisins : le retoucher s'entend le moins.
+fn flattest(s: &[f32]) -> usize {
+    let step = |i: usize| (2 * i..2 * i + 2).map(|k| (s[k] - s[k - 2]).abs() + (s[k + 2] - s[k]).abs()).sum::<f32>();
+    (1..s.len() / 2 - 1).min_by(|a, b| step(*a).total_cmp(&step(*b))).unwrap_or(1)
 }
 
 struct Stream {
@@ -120,8 +175,9 @@ impl Stream {
             if !mic {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
-            // Tampon de 500 ms : large marge pour ne se réveiller que 25 fois par seconde.
-            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 5_000_000, 0, &fmt, None)?;
+            // Tampon de 2 s : ouvrir l'autre source peut bloquer ce fil un long moment, un
+            // casque sans fil par exemple. Rien ne doit déborder pendant ce temps.
+            client.Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 20_000_000, 0, &fmt, None)?;
             let capture = client.GetService()?;
             client.Start()?;
             Ok(Self { client, capture, id })
@@ -278,17 +334,53 @@ pub fn track_layout(cfg: &Config) -> Vec<Vec<bool>> {
     }
 }
 
+/// Media Foundation et COM, rendus à la fin du fil ou après une erreur.
+struct Media;
+
+impl Media {
+    fn new() -> WResult<Self> {
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+            let me = Self;
+            MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
+            Ok(me)
+        }
+    }
+}
+
+impl Drop for Media {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            CoUninitialize();
+        }
+    }
+}
+
+/// Attend que le son ait rejoint l'instant `end`, une seconde au plus.
+pub fn wait_for(sh: &Shared, end: i64) {
+    let want = index(sh.t0, end);
+    let there = || sh.audio.iter().all(|r| r.lock().unwrap().metas().next_back().is_none_or(|m| m.time + FRAME >= want));
+    for _ in 0..50 {
+        if there() || sh.stop.load(Relaxed) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
     let layout = track_layout(cfg);
     if layout.is_empty() {
         return Ok(());
     }
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        MFStartup(MF_VERSION, MFSTARTUP_LITE)?;
-    }
+    let _media = Media::new()?;
     let en: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)? };
-    let mut done = index(sh.t0, now());
+    // Reprend où la piste s'est arrêtée, au début ou après une panne : le trou devient du
+    // silence. Sans cela, un clip qui commence dedans aurait tout son son en avance.
+    let start = index(sh.t0, now());
+    let last = sh.audio.iter().filter_map(|r| r.lock().unwrap().metas().next_back().map(|m| m.time + FRAME)).max();
+    let mut done = last.unwrap_or(0).max(start - HOLE);
     let mut sources: Vec<Source> = layout
         .iter()
         .flatten()
@@ -296,7 +388,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
             mic,
             stream: None,
             retry_at: 0,
-            line: Timeline { base: done, data: VecDeque::new() },
+            line: Timeline::starting(done),
         })
         .collect();
     let mut encoders = layout.iter().map(|_| Aac::new(done)).collect::<WResult<Vec<_>>>()?;
@@ -312,7 +404,10 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
         for s in &mut sources {
             if s.stream.is_none() && t >= s.retry_at {
                 match Stream::open(&en, s.mic) {
-                    Ok(st) => s.stream = Some(st),
+                    Ok(st) => {
+                        s.line.reset();
+                        s.stream = Some(st);
+                    }
                     Err(e) => {
                         if s.retry_at == 0 {
                             log(format!("{} indisponible : {e}", if s.mic { "micro" } else { "son du PC" }));
@@ -325,20 +420,30 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
                 // Suit le périphérique par défaut (casque branché, sortie changée…).
                 let moved = check && device(&en, s.mic).is_ok_and(|d| d.1 != st.id);
                 let line = &mut s.line;
-                let r = st.pump(|at, n, pcm| line.place(plausible(at, now()).map(|t| index(sh.t0, t)), n, pcm));
+                let r = st.pump(|at, n, pcm| {
+                    let t = now();
+                    let here = index(sh.t0, t);
+                    // Sans heure fiable, seule limite : un son ne finit pas dans le futur.
+                    let at = plausible(at, t).map(|t| index(sh.t0, t)).or_else(|| (line.end() + n > here + DRIFT).then_some(here - n));
+                    line.place(at, n, pcm)
+                });
                 if r.is_err() || moved {
                     s.stream = None;
                     s.retry_at = 1;
                 }
             }
         }
-        let n = (index(sh.t0, now()) - LATENESS - done).max(0) / FRAME * FRAME;
-        if n > RATE * 5 {
+        // Heure lue avant de vider les sources : ce qu'elles ont reçu depuis attend encore, et
+        // serait remplacé par du silence.
+        let n = (index(sh.t0, t) - LATENESS - done).max(0) / FRAME * FRAME;
+        if n > RATE * 5 && done >= start {
             return Err("reprise du son après une mise en veille".into());
         }
         if n == 0 {
             continue;
         }
+        // Un trou se comble par morceaux d'une seconde.
+        let n = n.min(RATE / FRAME * FRAME);
         let mut it = sources.iter_mut();
         for (i, group) in layout.iter().enumerate() {
             mix.clear();
@@ -375,7 +480,7 @@ mod tests {
 
     #[test]
     fn la_ligne_de_temps_reste_continue() {
-        let mut l = Timeline { base: 1000, data: VecDeque::new() };
+        let mut l = Timeline::starting(1000);
         l.place(Some(1000), 480, Some(&[0.5; 960]));
         // Léger écart d'horloge : on enchaîne sans trou.
         l.place(Some(1500), 480, Some(&[0.5; 960]));
@@ -391,6 +496,50 @@ mod tests {
         assert_eq!(l.end(), 5920);
     }
 
+    /// Dix minutes de son pur, avec une carte son un peu rapide ou un peu lente.
+    #[test]
+    fn derive_d_horloge_sans_coupure() {
+        const N: i64 = 480;
+        for ppm in [-200.0f64, 0.0, 200.0] {
+            let mut l = Timeline::starting(0);
+            let w = 1000.0 * std::f64::consts::TAU / RATE as f64;
+            let (mut last, mut worst, mut far) = ([0f32; 2], 0f32, 0i64);
+            for p in 0..60_000i64 {
+                // Heure réelle de ce paquet, avec une gigue de 3 ms.
+                let true_at = (p * N) as f64 * (1.0 + ppm / 1e6);
+                let at = true_at as i64 + (p * 7919 % 289) - 144;
+                let s: Vec<f32> = (0..N).flat_map(|i| [((p * N + i) as f64 * w).sin() as f32 * 0.5; 2]).collect();
+                l.place(Some(at), N, Some(&s));
+                far = far.max((l.end() - N - true_at as i64).abs());
+                // Une coupure casse la pente du son ; une retouche la suit.
+                for v in l.data.iter().step_by(2) {
+                    worst = worst.max((v - 2.0 * last[1] + last[0]).abs());
+                    last = [last[1], *v];
+                }
+                l.base += l.data.len() as i64 / 2;
+                l.data.clear();
+            }
+            assert!(far < DRIFT / 2, "{ppm} ppm : {far} échantillons d'écart");
+            // Pente d'un son de 1 kHz à ce volume : 0,065 par échantillon.
+            assert!(worst < 0.07, "{ppm} ppm : rupture de {worst}");
+        }
+    }
+
+    #[test]
+    fn pilote_toujours_en_retard() {
+        let mut l = Timeline::starting(0);
+        let mut kept = 0;
+        for p in 0..1000i64 {
+            // Ce que `run` a déjà rempli, puis un paquet daté 300 ms trop tôt.
+            l.silence_to(p * 480 + 480 - LATENESS);
+            let before = l.end();
+            l.place(Some(p * 480 - RATE * 3 / 10), 480, Some(&[0.5; 960]));
+            kept += (l.end() - before == 480) as u32;
+        }
+        assert!(kept > 970, "{kept}");
+        assert!((l.end() - 1000 * 480).abs() < LATENESS + DRIFT);
+    }
+
     #[test]
     fn heure_fausse_ignoree() {
         let t = 5_000_000_000;
@@ -403,7 +552,7 @@ mod tests {
     #[test]
     fn le_melange_est_inchange() {
         let bruit = |i: usize| ((i * 7919 % 2001) as f32 / 1000.0 - 1.0) * 1.3;
-        let mut l = Timeline { base: 7, data: VecDeque::new() };
+        let mut l = Timeline::starting(7);
         let (mut coupee, mut i) = (false, 0);
         for tour in 0..200 {
             let n = 2048 * (1 + tour % 3);

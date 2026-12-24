@@ -14,6 +14,7 @@ use rec::{agent, ipc, win};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -23,10 +24,24 @@ enum Job {
     Scan(PathBuf, Option<Arc<Vec<Clip>>>),
     /// Grande image pour le clip mis en avant, petite pour les autres.
     Thumb(PathBuf, bool),
+    /// Place sur le disque de ce dossier, et ce qui est affiché.
+    Space(PathBuf, Option<Room>),
 }
 enum Done {
-    Clips(Arc<Vec<Clip>>),
+    /// Clips du dossier, ou rien si son disque ne répond pas ; puis le temps de lecture.
+    Clips(PathBuf, Option<Arc<Vec<Clip>>>, Duration),
     Thumb(PathBuf, bool, Option<ColorImage>, Color32),
+    Space(PathBuf, Room),
+}
+
+/// Place libre et taille d'un disque ; rien s'il est absent.
+type Room = Option<(u64, u64)>;
+
+#[derive(Default)]
+struct Space {
+    room: Option<Room>,
+    at: Option<Instant>,
+    asked: bool,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -58,7 +73,13 @@ struct Ear {
     heard: Option<Instant>,
 }
 
-type Images = HashMap<PathBuf, Option<(TextureHandle, Color32)>>;
+/// Image d'un clip, vide tant qu'elle n'est pas arrivée ou si Windows n'en a pas.
+struct Picture {
+    image: Option<(TextureHandle, Color32)>,
+    seen: Instant,
+}
+
+type Images = HashMap<PathBuf, Picture>;
 
 struct Ui {
     tab: Tab,
@@ -66,8 +87,15 @@ struct Ui {
     saved: Config,
     draft: Config,
     monitors: Vec<Screen>,
+    screens_at: Instant,
     clips: Arc<Vec<Clip>>,
     loaded: bool,
+    /// Le disque des clips ne répond pas.
+    away: bool,
+    /// Lecture du dossier en cours, et si une suppression l'a rendue fausse.
+    scanning: bool,
+    outdated: bool,
+    spaces: HashMap<PathBuf, Space>,
     game: Option<String>,
     to_top: bool,
     thumbs: Images,
@@ -76,6 +104,13 @@ struct Ui {
     jobs: Sender<Job>,
     done: Receiver<Done>,
     status: Option<ipc::Status>,
+    /// Dernière réponse de l'agent, et depuis quand il n'arrive pas à capturer.
+    answered: Instant,
+    stuck: Option<Instant>,
+    /// La nouvelle version prend la suite ; cette fenêtre se ferme.
+    leaving: bool,
+    /// Images dessinées depuis l'ouverture, jusqu'à deux.
+    frames: u8,
     next_poll: Instant,
     next_scan: Instant,
     /// Raccourci attendu : son action, puis si l'attente a commencé.
@@ -94,14 +129,31 @@ struct Ui {
 fn worker(ctx: Context, jobs: Receiver<Job>, out: Sender<Done>) {
     library::com_init();
     let mut scanner = Scanner::default();
-    for j in jobs {
+    let mut todo = Vec::new();
+    loop {
+        if todo.is_empty() {
+            let Ok(j) = jobs.recv() else { return };
+            todo.push(j);
+        }
+        todo.extend(jobs.try_iter());
+        // Le dossier d'abord, puis l'image demandée en dernier : celle qu'on regarde.
+        let next = todo.iter().position(|j| !matches!(j, Job::Thumb(..))).unwrap_or(todo.len() - 1);
         // Liste inchangée : la prochaine image la lira, inutile d'en dessiner une exprès.
         let mut quiet = false;
-        let r = match j {
+        let r = match todo.remove(next) {
             Job::Scan(p, shown) => {
-                let clips = Arc::new(scanner.scan(&p));
-                quiet = shown.is_some_and(|s| s == clips);
-                Done::Clips(clips)
+                let t = Instant::now();
+                // Dossier vide et disque absent se ressemblent : la liste affichée ne part pas
+                // pour un câble débranché.
+                let away = !p.is_dir() && !p.ancestors().last().is_some_and(Path::is_dir);
+                let clips = (!away).then(|| Arc::new(scanner.scan(&p)));
+                quiet = clips.is_some() && shown == clips;
+                Done::Clips(p, clips, t.elapsed())
+            }
+            Job::Space(p, shown) => {
+                let room = win::disk_space(&p);
+                quiet = shown == Some(room);
+                Done::Space(p, room)
             }
             Job::Thumb(p, big) => {
                 // Opaque : la conversion sans calcul d'alpha donne les mêmes octets.
@@ -248,6 +300,11 @@ fn hotkey_text(h: Hotkey) -> String {
     s + &key_name(h.vk)
 }
 
+fn screens() -> Vec<Screen> {
+    let all = win::monitors().unwrap_or_default().into_iter();
+    all.map(|m| Screen { name: m.name, width: m.width, height: m.height, at: m.at, primary: m.primary }).collect()
+}
+
 /// Refuse les raccourcis qui empêcheraient d'écrire normalement.
 fn acceptable(h: Hotkey) -> bool {
     let standalone = matches!(h.vk, 5 | 6 | 0x13 | 0x21..=0x24 | 0x2C | 0x2D | 0x60..=0x6F | 0x70..=0x87 | 0x91);
@@ -279,21 +336,31 @@ impl Ui {
                 ctx.request_repaint();
             }
         });
-        let cfg = Config::load();
+        let read = Config::load();
+        let hello = if read.is_none() {
+            Some("Un autre programme tient tes réglages. Ferme cette fenêtre et rouvre-la avant de les changer.".into())
+        } else {
+            updated.then(|| format!("rec est à jour : version {}", rec::update::VERSION))
+        };
+        let cfg = read.unwrap_or_else(|| {
+            let mut c = Config::default();
+            c.sanitize();
+            c
+        });
         let news = upgrade::News::new(&cc.egui_ctx, cfg.updates);
-        let monitors = win::monitors()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|m| Screen { name: m.name, width: m.width, height: m.height, at: m.at, primary: m.primary })
-            .collect();
         Self {
             tab: if std::env::args().any(|a| a == "--settings") { Tab::Settings } else { Tab::Clips },
             page: 0,
             draft: cfg.clone(),
             saved: cfg,
-            monitors,
+            monitors: screens(),
+            screens_at: Instant::now(),
             clips: Arc::default(),
             loaded: false,
+            away: false,
+            scanning: false,
+            outdated: false,
+            spaces: HashMap::new(),
             game: None,
             to_top: false,
             thumbs: HashMap::new(),
@@ -302,6 +369,10 @@ impl Ui {
             jobs,
             done,
             status: None,
+            answered: Instant::now(),
+            stuck: None,
+            leaving: false,
+            frames: 0,
             next_poll: Instant::now(),
             next_scan: Instant::now(),
             capture_key: None,
@@ -310,7 +381,7 @@ impl Ui {
             news,
             ear: Ear::default(),
             picking: None,
-            message: updated.then(|| (format!("rec est à jour : version {}", rec::update::VERSION), Instant::now())),
+            message: hello.map(|m| (m, Instant::now())),
         }
     }
 
@@ -323,29 +394,55 @@ impl Ui {
         if t >= self.next_poll {
             let film = |s: Option<ipc::Status>| s.is_some_and(|s| s.film_s.is_some());
             let was = film(self.status);
-            self.status = ipc::status();
+            let answer = ipc::status();
+            if answer.is_some() {
+                self.answered = t;
+            }
+            // Occupé à finir un enregistrement ou à appliquer un réglage, l'agent tarde à
+            // répondre : il n'est pas arrêté pour autant.
+            if answer.is_some() || ipc::agent().is_none() || t - self.answered > Duration::from_secs(10) {
+                self.status = answer;
+            }
+            let failing = self.status.is_some_and(|s| !s.recording && !s.paused);
+            self.stuck = if failing { self.stuck.or(Some(t)) } else { None };
             if was && !film(self.status) {
                 self.next_scan = t + Duration::from_millis(600);
             }
             self.next_poll = t + Duration::from_secs(1);
         }
-        if t >= self.next_scan {
+        if t >= self.next_scan && !self.scanning {
+            self.scanning = true;
             let _ = self.jobs.send(Job::Scan(self.saved.clips_dir.clone(), self.loaded.then(|| self.clips.clone())));
             self.next_scan = t + Duration::from_secs(3);
         }
         while let Ok(d) = self.done.try_recv() {
             match d {
-                Done::Clips(c) => {
-                    self.loaded = true;
-                    self.thumbs.retain(|p, _| c.iter().any(|c| c.path == *p));
-                    // Une seule grande image suffit : celle qu'on regarde.
-                    self.clips = c;
-                    let top = self.shown().next().map(|c| c.path.clone());
-                    self.posters.retain(|p, _| Some(p) == top.as_ref());
+                Done::Clips(dir, clips, took) => {
+                    self.scanning = false;
+                    // Dossier changé ou clip supprimé entre-temps : cette liste ne vaut plus rien.
+                    if std::mem::take(&mut self.outdated) || dir != self.saved.clips_dir {
+                        self.next_scan = t;
+                        ctx.request_repaint();
+                        continue;
+                    }
+                    if took > Duration::from_millis(300) {
+                        // Disque ou réseau lent : inutile de le relire sans arrêt.
+                        self.next_scan = t + (took * 10).min(Duration::from_secs(30));
+                    }
+                    self.away = clips.is_none();
+                    if let Some(c) = clips {
+                        self.loaded = true;
+                        self.receive(c);
+                    }
                 }
                 Done::Thumb(p, big, img, tint) => {
-                    let tex = img.map(|i| (ctx.load_texture(p.to_string_lossy(), i, TextureOptions::LINEAR), tint));
-                    if big { &mut self.posters } else { &mut self.thumbs }.insert(p, tex);
+                    // Oubliée si son clip n'est plus à l'écran depuis longtemps.
+                    if let Some(t) = if big { &mut self.posters } else { &mut self.thumbs }.get_mut(&p) {
+                        t.image = img.map(|i| (ctx.load_texture(p.to_string_lossy(), i, TextureOptions::LINEAR), tint));
+                    }
+                }
+                Done::Space(p, room) => {
+                    self.spaces.insert(p, Space { room: Some(room), at: Some(t), asked: false });
                 }
             }
         }
@@ -357,8 +454,23 @@ impl Ui {
                 self.picking = None;
             }
         }
-        self.news.poll(ctx);
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Nouvelle liste de clips.
+    fn receive(&mut self, c: Arc<Vec<Clip>>) {
+        if *c != *self.clips {
+            // Un fichier modifié depuis redonne son image : il était peut-être encore en copie.
+            let dates = |v: &[Clip]| v.iter().map(|c| (c.path.clone(), c.modified)).collect::<HashMap<_, _>>();
+            let (old, new) = (dates(&self.clips), dates(&c));
+            let same = |p: &PathBuf| new.get(p).is_some_and(|m| old.get(p).is_none_or(|o| o == m));
+            self.thumbs.retain(|p, _| same(p));
+            self.posters.retain(|p, _| same(p));
+            self.clips = c;
+        }
+        // Une seule grande image suffit : celle qu'on regarde.
+        let top = self.shown().next().map(|c| c.path.clone());
+        self.posters.retain(|p, _| Some(p) == top.as_ref());
     }
 
     /// Barre du haut : elle remplace aussi le cadre de Windows.
@@ -366,7 +478,7 @@ impl Ui {
         let r = ui.max_rect();
         let ctx = ui.ctx().clone();
         let full = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let grab = ui.interact(r, Id::unique("titre"), Sense::click_and_drag());
+        let grab = ui.interact(r, Id::unique("titre"), Sense::CLICK | Sense::DRAG);
         if grab.double_clicked() {
             ctx.send_viewport_cmd(ViewportCommand::Maximized(!full));
         } else if grab.drag_started_by(PointerButton::Primary) {
@@ -409,6 +521,7 @@ impl Ui {
             x -= 46.0;
             let resp = ui.interact(b, Id::unique(tip), Sense::click());
             let p = ui.painter();
+            focus(p, &resp, b.shrink(6.0), 2.0);
             if resp.hovered() {
                 p.rect_filled(b, 0.0, if i == 0 { Color32::from_rgb(196, 52, 40) } else { veil(26) });
             }
@@ -460,12 +573,15 @@ impl Ui {
                 Some((m, _)) => (m.as_str(), GOLD),
                 None => (t, if restart { GOLD } else { SOFT }),
             };
-            line(p, inner.left_center(), Align2::LEFT_CENTER, t, text(16.0), col, inner.width() - 260.0);
+            let g = p.layout(t.into(), text(16.0), col, inner.width() - 260.0);
+            p.galley(Align2::LEFT_CENTER.anchor_size(inner.left_center(), g.size()).min, g, col);
             ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
                 if button(ui, "Appliquer", Kind::Gold, true).clicked() {
+                    self.capture_key = None;
                     self.apply();
                 }
                 if button(ui, "Annuler", Kind::Quiet, true).clicked() {
+                    self.capture_key = None;
                     self.draft = self.saved.clone();
                 }
             });
@@ -474,11 +590,13 @@ impl Ui {
 
         let (live, paused) = self.status.map_or((false, false), |s| (s.recording, s.paused));
         let film = self.status.and_then(|s| s.film_s);
+        let stuck = self.stuck.is_some_and(|t| t.elapsed() > Duration::from_secs(10));
         let head = match self.status {
             None => "À l'arrêt".into(),
             _ if film.is_some() => format!("Enregistre  {}", duration_text(film.unwrap_or(0) as f64)),
             Some(_) if paused => "En pause".into(),
             Some(_) if live => "Prêt".into(),
+            Some(_) if stuck => "En panne".into(),
             Some(_) => "Démarre…".into(),
         };
         ui.scope_builder(layout(Layout::left_to_right(Align::Center)), |ui| {
@@ -566,6 +684,18 @@ impl Ui {
         let track = Rect::from_min_max(pos2(a, r.top() + 14.0), pos2(b, r.top() + 44.0));
         let held = self.status.map_or(0, |s| s.buffered_s).min(self.saved.duration_s);
         let p = ui.painter();
+        if let Some((m, _)) = &self.message {
+            // Trop long pour une ligne : il prend la place du fil plutôt que d'être coupé.
+            let g = p.layout_job({
+                let mut j = text::LayoutJob::simple(m.clone(), text(14.5), GOLD, track.width());
+                j.halign = Align::Center;
+                j
+            });
+            if g.rows.len() > 1 {
+                p.galley(pos2(track.center().x, r.center().y - g.size().y / 2.0), g, GOLD);
+                return;
+            }
+        }
         memory_thread(p, track, held as f32 / self.saved.duration_s as f32, paused, live);
         let place = if self.saved.buffer == Buffer::Disk { "gardées" } else { "en mémoire" };
         let (t, col) = match &self.message {
@@ -574,7 +704,10 @@ impl Ui {
             None if live && track.width() < 265.0 => (format!("{} {place}", duration_long(held)), SOFT),
             None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
             None if live => (format!("{} {place} sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
+            None if paused && track.width() < 265.0 => ("Rien ne s'enregistre".into(), SOFT),
             None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),
+            None if stuck && track.width() < 265.0 => ("Capture impossible".into(), EMBER),
+            None if stuck => ("Capture impossible, rec réessaie".into(), EMBER),
             None if self.status.is_none() && track.width() < 265.0 => ("rec est arrêté".into(), SOFT),
             None if self.status.is_none() => ("Appuie sur lecture pour démarrer rec".into(), SOFT),
             None => (String::new(), SOFT),
@@ -643,6 +776,9 @@ impl Ui {
         self.draft.sanitize();
         match self.draft.save() {
             Ok(()) => {
+                if self.saved.clips_dir != self.draft.clips_dir {
+                    (self.clips, self.loaded, self.away) = (Arc::default(), false, false);
+                }
                 self.saved = self.draft.clone();
                 self.next_scan = Instant::now();
                 self.next_poll = Instant::now() + Duration::from_millis(400);
@@ -691,6 +827,9 @@ impl eframe::App for Ui {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static STEP: AtomicUsize = AtomicUsize::new(0);
         let Ok(all) = std::env::var("REC_GESTES") else { return };
+        if std::env::args().any(|a| a == upgrade::DONE) {
+            return; // les gestes étaient pour la fenêtre d'avant
+        }
         ctx.request_repaint();
         let n = STEP.load(Ordering::Relaxed);
         if input.time.unwrap_or(0.0) < 1.2 + 0.2 * n as f64 {
@@ -718,10 +857,21 @@ impl eframe::App for Ui {
 
     /// Appelé même fenêtre réduite, quand `ui` ne l'est plus : le micro est alors relâché.
     fn logic(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        self.news.poll();
+        if self.news.installing() && ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.say("Installation en cours : rec va se rouvrir tout seul");
+        }
+        // Les changements en attente ne se perdent pas : rec se rouvre une fois réglés.
+        if self.news.installed() && !self.leaving && self.draft == self.saved {
+            // `main` lance la nouvelle fenêtre une fois celle-ci fermée.
+            self.leaving = true;
+            LEAVING.store(true, Relaxed);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
         while let Ok(settings) = self.calls.try_recv() {
-            if settings {
-                self.tab = Tab::Settings;
-            }
+            self.tab = if settings { Tab::Settings } else { Tab::Clips };
+            self.capture_key = None;
             ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
@@ -732,6 +882,14 @@ impl eframe::App for Ui {
 
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Ouverte depuis un jeu, la fenêtre peut naître derrière lui.
+        if self.frames < 2 {
+            self.frames += 1;
+            if self.frames == 2 && !ctx.input(|i| i.focused) && std::env::var_os("REC_HOME").is_none() {
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
+            ctx.request_repaint();
+        }
         self.poll(&ctx);
         self.capture_hotkey(&ctx);
         if self.message.as_ref().is_some_and(|m| m.1.elapsed() > Duration::from_secs(4)) {
@@ -763,6 +921,9 @@ impl eframe::App for Ui {
     }
 }
 
+/// Fermée pour laisser la place à la nouvelle version.
+static LEAVING: AtomicBool = AtomicBool::new(false);
+
 fn main() -> eframe::Result {
     let arg = |x: &str| std::env::args().any(|a| a == x);
     let updated = arg(upgrade::DONE);
@@ -775,8 +936,30 @@ fn main() -> eframe::Result {
         .with_decorations(false)
         .with_inner_size([1180.0, 780.0])
         .with_min_inner_size([860.0, 560.0]);
-    let options = eframe::NativeOptions { viewport, centered: true, ..Default::default() };
-    eframe::run_native("rec", options, Box::new(|cc| Ok(Box::new(Ui::new(cc, only, updated)))))
+    // Sur un petit écran, ou agrandi à 150 %, le bas passerait sous la barre des tâches.
+    let fit = |b: ViewportBuilder| {
+        // Développement seulement : `REC_PLACE=1930,20` ouvre la fenêtre là, sans passer devant.
+        #[cfg(debug_assertions)]
+        if let Some((x, y)) = std::env::var("REC_PLACE").ok().and_then(|p| {
+            let (x, y) = p.split_once(',')?;
+            Some((x.parse::<f32>().ok()?, y.parse::<f32>().ok()?))
+        }) {
+            return b.with_position([x, y]).with_active(false);
+        }
+        let tight = b.position.is_some_and(|p| p.y < 22.0);
+        b.with_maximized(tight)
+    };
+    let options = eframe::NativeOptions { viewport, centered: true, window_builder: Some(Box::new(fit)), ..Default::default() };
+    let r = eframe::run_native("rec", options, Box::new(|cc| Ok(Box::new(Ui::new(cc, only, updated)))));
+    if LEAVING.load(Relaxed) {
+        // Un antivirus peut retenir plusieurs secondes un programme tout neuf : autant que ce
+        // soit sans fenêtre figée à l'écran.
+        let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec-ui.exe");
+        if let Err(e) = std::process::Command::new(exe).arg(upgrade::DONE).spawn() {
+            win::log(format!("nouvelle fenêtre : {e}"));
+        }
+    }
+    r
 }
 
 #[cfg(test)]
@@ -802,17 +985,19 @@ mod tests {
         let one = Arc::new(Scanner::default().scan(&root));
         let none = Arc::default();
         // Premier chargement, rien de neuf, clip remis en place, clip disparu, toujours vide.
+        jobs.send(Job::Thumb(root.join("absent.mp4"), false)).unwrap();
         for (p, shown) in [(&root, None), (&root, Some(&one)), (&root, Some(&none)), (&dir, Some(&one)), (&dir, Some(&none))] {
             jobs.send(Job::Scan(p.clone(), shown.cloned())).unwrap();
         }
         drop(jobs);
         worker(ctx.clone(), jr, dt);
         std::fs::remove_dir_all(&root).unwrap();
-        // Toutes les réponses arrivent, mais seuls les trois changements demandent une image.
-        let n: Vec<_> = done.iter().map(|d| if let Done::Clips(c) = d { c.len() } else { 9 }).collect();
-        assert_eq!(n, [1, 1, 1, 0, 0]);
+        // Le dossier passe avant la miniature demandée plus tôt. Toutes les réponses arrivent,
+        // mais seuls les trois changements et la miniature demandent une image.
+        let n: Vec<_> = done.iter().map(|d| if let Done::Clips(_, Some(c), _) = d { c.len() } else { 9 }).collect();
+        assert_eq!(n, [1, 1, 1, 0, 0, 9]);
         ctx.run_ui(RawInput::default(), |_| {}).drop_without_applying_deltas();
-        assert_eq!(ctx.repaint_causes().len(), 3);
+        assert_eq!(ctx.repaint_causes().len(), 4);
     }
 
     #[test]

@@ -23,6 +23,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub use audio::{MicMeter, BITRATE as AUDIO_BITRATE};
@@ -63,16 +64,18 @@ impl Engine {
         } else {
             None
         };
-        let audio_bytes = AUDIO_BITRATE as usize / 8 * (cfg.duration_s as usize + 6) * 5 / 4;
+        let audio_bytes = AUDIO_BITRATE as usize / 8 * (cfg.duration_s + 6 + SLOW_DISK) as usize * 5 / 4;
         let sh = Arc::new(Shared {
             t0: now(),
             fps: cfg.fps,
             duration_s: cfg.duration_s,
             stop: AtomicBool::new(false),
             recording: AtomicBool::new(false),
-            // Dix secondes de marge : le temps qu'une sauvegarde démarre.
+            // Rien n'expire pendant une sauvegarde : au-delà de la durée, deux secondes suffisent.
             video: Mutex::new(
-                Ring::with_span(cfg.video_ring_bytes(), (cfg.duration_s as i64 + 10) * cfg.fps as i64).on(store.clone()),
+                Ring::with_span(cfg.video_ring_bytes(), (cfg.duration_s as i64 + 2) * cfg.fps as i64)
+                    .slack(cfg.video_bytes(SLOW_DISK))
+                    .on(store.clone()),
             ),
             video_info: OnceLock::new(),
             audio: audio::track_layout(cfg).iter().map(|_| Mutex::new(Ring::new(audio_bytes).on(store.clone()))).collect(),
@@ -84,8 +87,12 @@ impl Engine {
         let audio = spawn("audio")
             .spawn(move || {
                 // Une panne de son ne doit jamais arrêter l'image.
+                let mut failures = 0u32;
                 while let Err(e) = audio::run(&c, &s) {
-                    log(format!("son : {e}"));
+                    failures += 1;
+                    if worth_logging(failures) {
+                        log(format!("son : {e}"));
+                    }
                     for _ in 0..20 {
                         if s.stop.load(Relaxed) {
                             return;
@@ -113,9 +120,28 @@ impl Engine {
     }
 }
 
+/// Secondes de vidéo gardées en plus pendant une sauvegarde, le temps qu'un disque se réveille.
+const SLOW_DISK: u32 = 20;
+
+/// Une panne qui dure ne remplit pas le journal.
+fn worth_logging(failures: u32) -> bool {
+    failures <= 3 || failures % 50 == 0
+}
+
+/// « disque plein » devient « Disque plein. »
+fn phrase(e: &str) -> String {
+    let mut c = e.chars();
+    let s = c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect());
+    if s.ends_with('.') { s } else { s + "." }
+}
+
 struct App {
     hwnd: HWND,
     cfg: Config,
+    /// Les réglages n'ont pas pu être lus : à refaire dès que le fichier est libre.
+    stale: bool,
+    /// Ce que montre l'icône ; rien si Windows ne l'a pas encore acceptée.
+    shown: Option<tray::Look>,
     engine: Option<Engine>,
     paused: bool,
     film: Option<film::Film>,
@@ -166,6 +192,12 @@ fn chime(ok: bool) {
 }
 
 impl App {
+    /// Met l'icône à jour, ou la pose si elle manque.
+    fn draw(&mut self) {
+        let look = self.look();
+        self.shown = (tray::set(self.hwnd, look, false) || tray::set(self.hwnd, look, true)).then_some(look);
+    }
+
     fn register_hotkeys(&mut self) {
         self.keys.set(self.hwnd, &self.cfg);
         if self.keys.refused != 0 {
@@ -197,11 +229,11 @@ impl App {
     fn failed(&mut self, e: String) {
         self.failures += 1;
         // Espace les tentatives sans remplir le journal.
-        if self.failures <= 3 || self.failures % 50 == 0 {
+        if worth_logging(self.failures) {
             log(format!("capture interrompue : {e}"));
         }
         if self.failures == 3 {
-            tray::notify(self.hwnd, "Capture impossible", &e);
+            tray::notify(self.hwnd, "Capture impossible", &phrase(&e));
         }
         self.retry_at = now() + (self.failures.min(15) as i64 - 1) * 20_000_000;
     }
@@ -211,7 +243,12 @@ impl App {
     }
 
     fn reload(&mut self) {
-        let new = Config::load();
+        let read = Config::load();
+        self.stale = read.is_none();
+        let Some(new) = read else {
+            log("réglages tenus par un autre programme : ils seront relus");
+            return;
+        };
         let restart = !new.same_capture(&self.cfg);
         let key = self.keys.refused != 0 || Action::ALL.iter().any(|a| new.key(*a) != self.cfg.key(*a));
         self.cfg = new;
@@ -232,6 +269,13 @@ impl App {
     fn tick(&mut self) {
         self.collect_film();
         self.keys.tick(self.hwnd, &self.cfg);
+        // L'explorateur peut avoir refusé l'icône à l'ouverture d'une session chargée.
+        if self.shown != Some(self.look()) {
+            self.draw();
+        }
+        if self.stale && Config::reachable() {
+            self.reload();
+        }
         if self.paused && self.film.is_none() && !self.film_again {
             return;
         }
@@ -260,12 +304,15 @@ impl App {
         let game = self.history.dominant(10);
         self.film = Some(film::Film::start(e.sh.clone(), self.cfg.clips_dir.clone(), game));
         self.film_again = false;
-        tray::set(self.hwnd, self.look(), false);
+        self.draw();
     }
 
     fn save(&mut self, seconds: u32) {
         let end = now();
+        const FAILED: &str = "Clip non sauvegardé";
         let Some(sh) = self.engine.as_ref().map(|e| e.sh.clone()) else {
+            let why = if self.paused { "rec est en pause." } else { "La capture ne tourne pas en ce moment. rec réessaie." };
+            tray::notify(self.hwnd, FAILED, why);
             if self.cfg.sound {
                 chime(false);
             }
@@ -279,16 +326,20 @@ impl App {
             date: t.date(),
             clock: t.clock("-"),
         };
-        let sound = self.cfg.sound;
+        let (sound, h) = (self.cfg.sound, self.hwnd.0 as usize);
         self.saves.retain(|s| !s.is_finished());
         self.saves.push(std::thread::spawn(move || {
             // Laisse au son le temps de rattraper l'instant de l'appui.
             std::thread::sleep(std::time::Duration::from_millis(250));
+            audio::wait_for(&sh, end);
             let r = clip::save(&sh, end, seconds, &place);
             drop(hold);
             match &r {
                 Ok((p, s)) => log(format!("clip de {s:.1} s : {}", p.display())),
-                Err(e) => log(format!("clip non sauvegardé : {e}")),
+                Err(e) => {
+                    log(format!("clip non sauvegardé : {e}"));
+                    tray::notify(HWND(h as _), FAILED, &phrase(e));
+                }
             }
             if sound {
                 chime(r.is_ok());
@@ -328,7 +379,7 @@ impl App {
                 if self.cfg.sound {
                     chime(true);
                 }
-                tray::set(self.hwnd, self.look(), false);
+                self.draw();
             }
             return;
         }
@@ -338,7 +389,7 @@ impl App {
             if self.paused {
                 self.stop();
             }
-            tray::set(self.hwnd, self.look(), false);
+            self.draw();
             return;
         }
         if self.engine.is_none() {
@@ -347,7 +398,7 @@ impl App {
                 Ok(e) => self.engine = Some(e),
                 Err(e) => {
                     log(format!("enregistrement impossible : {e}"));
-                    tray::notify(self.hwnd, "Enregistrement impossible", &e);
+                    tray::notify(self.hwnd, "Enregistrement impossible", &phrase(&e));
                 }
             }
         }
@@ -371,6 +422,8 @@ impl App {
     /// Le film s'est terminé, de lui-même ou non. Attend au besoin la fin de son écriture.
     fn film_done(&mut self) {
         let Some(f) = self.film.take() else { return };
+        // Un arrêt demandé pendant que la capture se coupait reste un arrêt.
+        let asked = f.stopping();
         let (r, end) = f.join();
         match &r {
             Ok((p, s)) => log(format!("enregistrement de {s:.1} s : {}", p.display())),
@@ -379,19 +432,20 @@ impl App {
         match (&r, end) {
             (Ok(_), film::End::DiskFull) => tray::notify(self.hwnd, "Enregistrement arrêté", "Le disque des clips est presque plein. Ce qui a été enregistré est gardé."),
             (Ok(_), film::End::Broken) => tray::notify(self.hwnd, "Enregistrement arrêté", "Le disque des clips ne répond plus. Ce qui a été enregistré est gardé."),
-            (_, film::End::Capture) => log("capture coupée pendant un enregistrement : un autre suivra"),
-            (Err(e), _) => tray::notify(self.hwnd, "Enregistrement non gardé", e),
+            (Err(_), film::End::Broken) => tray::notify(self.hwnd, "Enregistrement interrompu", "Le disque des clips ne répond plus. Rebranche-le, puis quitte et relance rec : ce qui est déjà écrit sera récupéré."),
+            (_, film::End::Capture) if !asked => log("capture coupée pendant un enregistrement : un autre suivra"),
+            (Err(e), _) => tray::notify(self.hwnd, "Enregistrement non gardé", &phrase(e)),
             _ => {}
         }
-        self.film_again = end == film::End::Capture;
+        self.film_again = end == film::End::Capture && !asked;
         // Un arrêt demandé a déjà sonné, au moment de l'appui.
-        if self.cfg.sound && !self.film_again && (r.is_err() || end != film::End::Asked) {
+        if self.cfg.sound && !self.film_again && (r.is_err() || !asked) {
             chime(false);
         }
         if self.paused && !self.film_again {
             self.stop();
         }
-        tray::set(self.hwnd, self.look(), false);
+        self.draw();
     }
 
     fn end_film(&mut self) {
@@ -405,6 +459,7 @@ impl App {
         match (self.filming().is_some() || self.film_again, self.paused) {
             (true, _) => tray::Look::Film,
             (_, true) => tray::Look::Paused,
+            _ if self.failures >= 3 => tray::Look::Broken,
             _ => tray::Look::Live,
         }
     }
@@ -426,11 +481,14 @@ impl App {
         } else if self.film.is_none() {
             self.stop();
         }
-        tray::set(self.hwnd, self.look(), false);
+        self.draw();
     }
 }
 
 pub fn open_ui(args: &[&str]) {
+    crate::update::repair();
+    // Un raccourci appuyé en jeu nous donne le droit de passer devant : la fenêtre en hérite.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec-ui.exe");
     if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
         log(format!("interface introuvable ({}) : {e}", exe.display()));
@@ -505,7 +563,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             PostQuitMessage(0);
         }
         _ => {
-            if with_app(|a| (a.taskbar_created == m && m != 0).then_some(a.look())).flatten().map(|p| tray::set(h, p, true)).is_none() {
+            // L'explorateur a redémarré : il a oublié l'icône.
+            if with_app(|a| (a.taskbar_created == m && m != 0).then(|| a.draw())).flatten().is_none() {
                 return DefWindowProcW(h, m, wp, lp);
             }
         }
@@ -515,7 +574,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
 
 /// Lance l'agent. Faux s'il tournait déjà.
 pub fn run() -> windows::core::Result<bool> {
+    std::panic::set_hook(Box::new(|i| log(format!("plantage : {i}"))));
     unsafe {
+        // Sans cela, un écran agrandi à 125 % ou 150 % serait vu, et enregistré, plus petit.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _mutex = CreateMutexW(None, false, ipc::lock())?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(false);
@@ -542,7 +604,14 @@ pub fn run() -> windows::core::Result<bool> {
             Some(hinst),
             None,
         )?;
-        let cfg = Config::load();
+        let read = Config::load();
+        let stale = read.is_none();
+        let cfg = read.unwrap_or_else(|| {
+            log("réglages tenus par un autre programme : ceux d'origine servent en attendant");
+            let mut c = Config::default();
+            c.sanitize();
+            c
+        });
         if !Path::exists(&home().join("config.json")) {
             if let Err(e) = cfg.save() {
                 log(format!("réglages non enregistrés : {e}"));
@@ -551,6 +620,8 @@ pub fn run() -> windows::core::Result<bool> {
         let mut app = App {
             hwnd,
             cfg,
+            stale,
+            shown: None,
             engine: None,
             paused: false,
             film: None,
@@ -562,12 +633,12 @@ pub fn run() -> windows::core::Result<bool> {
             history: Default::default(),
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
-        tray::set(hwnd, tray::Look::Live, true);
-        // Restes d'une coupure : films à récupérer, clips inachevés à effacer.
-        let (left, root) = (film::leftovers(&app.cfg.clips_dir), app.cfg.clips_dir.clone());
-        let start = std::time::SystemTime::now();
+        app.draw();
+        // Restes d'une coupure : films à récupérer, clips inachevés à effacer. À part : un
+        // dossier réseau peut mettre longtemps à répondre au démarrage de Windows.
+        let (start, root) = (std::time::SystemTime::now(), app.cfg.clips_dir.clone());
         std::thread::spawn(move || {
-            for p in left {
+            for p in film::leftovers(&root, start) {
                 match film::repair(&root, &p) {
                     Ok((to, s)) => log(format!("enregistrement interrompu récupéré, {s:.1} s : {}", to.display())),
                     Err(e) => log(format!("enregistrement interrompu illisible, {} : {e}", p.display())),
@@ -576,7 +647,9 @@ pub fn run() -> windows::core::Result<bool> {
             clip::sweep(&root, start);
         });
         app.register_hotkeys();
-        app.sync_autostart();
+        if !stale {
+            app.sync_autostart();
+        }
         app.start();
         APP.with(|a| *a.borrow_mut() = Some(app));
         SetTimer(Some(hwnd), TIMER, 2000, None);

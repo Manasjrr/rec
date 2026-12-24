@@ -35,6 +35,8 @@ enum Block {
 
 pub struct Ring {
     capacity: u64,
+    /// Octets permis en plus pendant une sauvegarde, rendus ensuite.
+    slack: u64,
     /// Durée à garder, dans l'unité de `Meta::time`.
     span: i64,
     holds: u32,
@@ -58,6 +60,7 @@ impl Ring {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity: capacity as u64,
+            slack: 0,
             span: i64::MAX,
             holds: 0,
             blocks: VecDeque::new(),
@@ -88,6 +91,13 @@ impl Ring {
         self
     }
 
+    /// Laisse à un disque en veille le temps de se réveiller : sans cette marge, le début
+    /// d'un clip court serait effacé avant d'être lu.
+    pub fn slack(mut self, bytes: u64) -> Self {
+        self.slack = bytes;
+        self
+    }
+
     /// Pendant une sauvegarde, seul le manque de place efface des paquets.
     pub fn hold(&mut self) {
         self.holds += 1;
@@ -103,7 +113,8 @@ impl Ring {
         if len == 0 || len > self.capacity {
             return;
         }
-        while self.metas.front().is_some_and(|m| self.end + len - m.off > self.capacity) {
+        let room = self.capacity + if self.holds > 0 { self.slack } else { 0 };
+        while self.metas.front().is_some_and(|m| self.end + len - m.off > room) {
             self.metas.pop_front();
         }
         if key && self.holds == 0 {
@@ -350,6 +361,23 @@ mod tests {
         r.release();
         fill(&mut r, 1000..1020);
         assert_eq!(r.metas().next().unwrap().time, 960);
+        check(&r);
+    }
+
+    #[test]
+    fn marge_seulement_pendant_une_sauvegarde() {
+        let mut r = Ring::new(1000).slack(500);
+        let fill = |r: &mut Ring, t: std::ops::Range<i64>| t.for_each(|i| r.push(i, true, &[&data(i, 10)]));
+        fill(&mut r, 0..100);
+        r.hold();
+        fill(&mut r, 100..150);
+        assert_eq!(r.metas().len(), 150);
+        fill(&mut r, 150..200);
+        assert_eq!(r.metas().len(), 150);
+        check(&r);
+        r.release();
+        fill(&mut r, 200..201);
+        assert_eq!(r.metas().len(), 100);
         check(&r);
     }
 

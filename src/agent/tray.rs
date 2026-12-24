@@ -24,6 +24,8 @@ pub enum Look {
     Live,
     Paused,
     Film,
+    /// La capture échoue ; rec réessaie.
+    Broken,
 }
 
 fn icon(paused: bool) -> HICON {
@@ -44,20 +46,23 @@ fn copy(dst: &mut [u16], s: &str) {
     dst.iter_mut().zip(s.encode_utf16().take(n)).for_each(|(d, c)| *d = c);
 }
 
-pub fn set(h: HWND, look: Look, add: bool) {
+/// Dessine l'icône. Faux si l'explorateur de Windows n'a pas répondu.
+pub fn set(h: HWND, look: Look, add: bool) -> bool {
     let mut d = data(h);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = WM_TRAY;
-    d.hIcon = icon(look == Look::Paused);
+    d.hIcon = icon(matches!(look, Look::Paused | Look::Broken));
     let tip = match look {
         Look::Live => "rec : prêt à garder un clip",
         Look::Paused => "rec : en pause",
         Look::Film => "rec : enregistrement en cours",
+        Look::Broken => "rec : capture impossible, nouvel essai en cours",
     };
     copy(&mut d.szTip, tip);
     unsafe {
-        let _ = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &d);
+        let ok = Shell_NotifyIconW(if add { NIM_ADD } else { NIM_MODIFY }, &d).as_bool();
         let _ = DestroyIcon(d.hIcon);
+        ok
     }
 }
 

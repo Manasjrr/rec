@@ -72,7 +72,15 @@ impl Place {
             .map(|i| dir.join(if i == 1 { format!("{base}.mp4") } else { format!("{base}_{i}.mp4") }))
             .find(|p| !p.exists())
             .unwrap();
-        std::fs::rename(tmp, &path)?;
+        // Un antivirus ou un indexeur peut tenir ce fichier tout neuf un instant.
+        let mut tries = 0;
+        while let Err(e) = std::fs::rename(tmp, &path) {
+            tries += 1;
+            if tries > 30 || e.kind() == io::ErrorKind::NotFound {
+                return Err(e);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
         Ok(path)
     }
 }
@@ -111,18 +119,34 @@ impl Drop for Hold {
     }
 }
 
+/// Liste des paquets, copiée par lots : une heure à 240 images par seconde retiendrait la
+/// capture plus longtemps que la durée d'une image.
+fn snapshot(r: &Mutex<Ring>) -> Vec<Meta> {
+    const LOT: usize = 1 << 14;
+    let mut v: Vec<Meta> = Vec::with_capacity(r.lock().unwrap().metas().len() + 1024);
+    loop {
+        let had = v.len();
+        let at = v.last().map_or(0, Meta::end);
+        v.extend(r.lock().unwrap().since(at).take(LOT));
+        if v.len() - had < LOT {
+            return v;
+        }
+    }
+}
+
 /// Enregistre les `seconds` secondes précédant `end` (horloge commune).
 pub fn save(sh: &Shared, end: i64, seconds: u32, place: &Place) -> Result<(PathBuf, f64), String> {
     let info = sh.video_info.get().ok_or("la capture n'a pas encore démarré")?;
     let fps = sh.fps as i64;
     let to = (end - sh.t0) * fps / 10_000_000;
-    let snap = |r: &Mutex<Ring>| r.lock().unwrap().metas().copied().collect::<Vec<_>>();
-    let all = snap(&sh.video);
+    let mut all = snapshot(&sh.video);
     let (a, b) = select(&all, to - seconds.min(sh.duration_s) as i64 * fps, to, fps * 5)
         .ok_or("rien à sauvegarder pour l'instant")?;
-    let mut rings = vec![&sh.video];
-    let mut metas = vec![all[a..b].to_vec()];
     let (v0, v1) = (all[a].time, all[b - 1].time + 1);
+    all.truncate(b);
+    all.drain(..a);
+    let mut rings = vec![&sh.video];
+    let mut metas = vec![all];
     let mut tracks = vec![Track {
         kind: video_kind(info),
         // Multiple de la cadence : durées exactes, sans dérive d'arrondi.
@@ -134,7 +158,8 @@ pub fn save(sh: &Shared, end: i64, seconds: u32, place: &Place) -> Result<(PathB
     }];
     for r in &sh.audio {
         let from = audio_from(v0, fps);
-        let m: Vec<_> = snap(r).into_iter().filter(|m| m.time >= from && m.time < v1 * RATE / fps).collect();
+        let mut m = snapshot(r);
+        m.retain(|m| m.time >= from && m.time < v1 * RATE / fps);
         if m.is_empty() {
             continue;
         }
@@ -191,6 +216,37 @@ mod tests {
         let mut r = Ring::new(4096);
         times.iter().for_each(|(t, k)| r.push(*t, *k, &[&[1]]));
         r.metas().copied().collect()
+    }
+
+    #[test]
+    fn liste_copiee_par_lots() {
+        let mut r = Ring::new(1 << 20);
+        (0..40_000).for_each(|i| r.push(i, i % 60 == 0, &[&[1]]));
+        let r = Mutex::new(r);
+        assert!(snapshot(&r).iter().map(|m| m.time).eq(0..40_000));
+        assert!(snapshot(&Mutex::new(Ring::new(10))).is_empty());
+    }
+
+    /// Un antivirus qui tient le fichier un instant ne doit pas faire perdre le clip.
+    #[test]
+    fn clip_tenu_par_un_autre_programme() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = std::env::temp_dir().join(format!("rec-tenu-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let tmp = root.join("a.tmp");
+        std::fs::write(&tmp, b"x").unwrap();
+        let held = std::fs::File::options().read(true).share_mode(1).open(&tmp).unwrap();
+        let place = Place { root: root.clone(), game: "Jeu".into(), date: "2026-12-24".into(), clock: "10-00-00".into() };
+        let path = std::thread::scope(|t| {
+            t.spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                drop(held);
+            });
+            place.take(&tmp).unwrap()
+        });
+        assert!(path.exists() && !tmp.exists());
+        assert!(place.take(&tmp).is_err(), "fichier absent : inutile d'attendre");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

@@ -15,17 +15,27 @@ jobs:
   publier:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
       - name: L'étiquette et Cargo.toml annoncent la même version
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "Cargo.toml : $v, étiquette : $env:GITHUB_REF_NAME" }
+          # rec ne sait comparer que des versions en trois nombres.
+          if ($v -notmatch '^\d+\.\d+\.\d+$') { throw "Version $v : trois nombres attendus" }
       - name: Encodeurs de Windows, absents des versions serveur
         continue-on-error: true
         run: Install-WindowsFeature Server-Media-Foundation
       - run: rustup toolchain install $env:RUST --profile minimal
       - run: cargo +$env:RUST test --locked
       - run: cargo +$env:RUST build --release --locked
+      - name: Les programmes portent bien cette version
+        run: |
+          foreach ($n in "rec.exe", "rec-ui.exe") {
+            $v = (Get-Item "target/release/$n").VersionInfo.FileVersion
+            if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "$n : $v, étiquette : $env:GITHUB_REF_NAME" }
+          }
       - name: Publier
         env:
           GH_TOKEN: ${{ github.token }}

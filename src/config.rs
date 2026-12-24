@@ -1,5 +1,6 @@
 //! Réglages, enregistrés dans `config.json` à côté de l'exécutable.
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,38 +140,64 @@ impl Config {
         home().join("config.json")
     }
 
-    pub fn load() -> Self {
-        let mut c = Self::read(&Self::path());
+    /// Réglages enregistrés, ou ceux d'origine au premier lancement. Rien si un autre
+    /// programme (antivirus, sauvegarde) tient le fichier plus de deux secondes : repartir
+    /// de ceux d'origine ferait perdre les vrais au prochain enregistrement.
+    pub fn load() -> Option<Self> {
+        let mut c = Self::read(&Self::path())?;
         c.sanitize();
-        c
+        Some(c)
     }
 
-    fn read(path: &Path) -> Self {
-        // Un antivirus peut tenir le fichier un instant : sans cet essai de plus, rec
-        // repartirait avec les réglages d'origine.
-        let bytes = (0..10).find_map(|_| match std::fs::read(path) {
+    /// Le fichier des réglages peut être lu en ce moment.
+    pub fn reachable() -> bool {
+        std::fs::File::open(Self::path()).is_ok()
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        let bytes = (0..40).find_map(|_| match std::fs::read(path) {
             Ok(b) => Some(b),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
             Err(_) => {
                 std::thread::sleep(std::time::Duration::from_millis(50));
                 None
             }
-        });
-        let bytes = bytes.unwrap_or_default();
-        serde_json::from_slice(&bytes).unwrap_or_else(|e| {
-            if !bytes.is_empty() {
-                // Gardé à côté : le prochain enregistrement des réglages l'écraserait.
-                let _ = std::fs::write(path.with_extension("json.illisible"), &bytes);
-                crate::win::log(format!("réglages illisibles, ceux d'origine sont repris : {e}"));
-            }
-            Self::default()
-        })
+        })?;
+        if bytes.is_empty() {
+            return Some(Self::default());
+        }
+        // Certains éditeurs ajoutent cette marque au début du fichier.
+        let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        Some(serde_json::from_slice(text).unwrap_or_else(|e| {
+            // Gardé à côté : le prochain enregistrement des réglages l'écraserait.
+            let _ = std::fs::write(path.with_extension("json.illisible"), &bytes);
+            crate::win::log(format!("réglages en partie illisibles, ceux d'origine les remplacent : {e}"));
+            Self::salvage(text)
+        }))
     }
 
-    /// Écrit dans un fichier temporaire puis renomme : jamais de réglages tronqués.
+    /// Garde chaque réglage lisible : une valeur inconnue ne fait pas oublier les autres.
+    fn salvage(text: &[u8]) -> Self {
+        let mut good = serde_json::Map::new();
+        if let Ok(serde_json::Value::Object(all)) = serde_json::from_slice(text) {
+            for (k, v) in all {
+                let one = serde_json::Map::from_iter([(k.clone(), v.clone())]);
+                if serde_json::from_value::<Self>(one.into()).is_ok() {
+                    good.insert(k, v);
+                }
+            }
+        }
+        serde_json::from_value(good.into()).unwrap_or_default()
+    }
+
+    /// Écrit dans un fichier temporaire puis renomme : jamais de réglages tronqués, même si
+    /// le courant est coupé juste après.
     pub fn save(&self) -> std::io::Result<()> {
         let tmp = home().join("config.json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(self)?)?;
+        f.sync_all()?;
+        drop(f);
         std::fs::rename(tmp, Self::path())
     }
 
@@ -259,10 +286,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rec-reglages-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.json");
-        assert!(Config::read(&p) == Config::default());
+        assert!(Config::read(&p) == Some(Config::default()));
         std::fs::write(&p, "{ coupé").unwrap();
-        assert!(Config::read(&p) == Config::default());
+        assert!(Config::read(&p) == Some(Config::default()));
         assert_eq!(std::fs::read(dir.join("config.json.illisible")).unwrap(), std::fs::read(&p).unwrap());
+        // Une valeur d'une autre version ne fait perdre qu'elle.
+        std::fs::write(&p, "\u{feff}{\"codec\":\"Vvc\",\"fps\":-1,\"clips_dir\":\"X\",\"autostart\":false,\"neuf\":1}").unwrap();
+        let wanted = Config { clips_dir: "X".into(), autostart: false, ..Config::default() };
+        assert!(Config::read(&p) == Some(wanted));
+        // Fichier tenu par un autre programme : surtout pas les réglages d'origine.
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options().write(true).share_mode(0).open(&p).unwrap();
+        assert!(Config::read(&p).is_none());
+        drop(held);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

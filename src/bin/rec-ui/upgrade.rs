@@ -63,23 +63,30 @@ impl News {
             })
             .and_then(|_| update::install());
             let _ = out.send(done.map_or_else(State::Failed, |_| State::Installed));
-            ctx.request_repaint();
+            // Répété : la suite dépend de cette image, même si la fenêtre est réduite.
+            for _ in 0..40 {
+                ctx.request_repaint();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
         });
     }
 
-    pub fn poll(&mut self, ctx: &Context) {
+    pub fn poll(&mut self) {
         while let Ok(s) = self.inbox.try_recv() {
             self.state = match s {
                 State::Failed(_) if self.quiet => State::Idle,
                 s => s,
             };
-            if matches!(self.state, State::Installed) {
-                // La nouvelle fenêtre prend la suite dès que celle-ci se ferme.
-                let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec-ui.exe");
-                let _ = std::process::Command::new(exe).arg(DONE).spawn();
-                ctx.send_viewport_cmd(ViewportCommand::Close);
-            }
         }
+    }
+
+    /// L'agent s'arrête et les programmes s'échangent : fermer la fenêtre laisserait rec arrêté.
+    pub fn installing(&self) -> bool {
+        matches!(self.state, State::Loading(100..))
+    }
+
+    pub fn installed(&self) -> bool {
+        matches!(self.state, State::Installed)
     }
 
     /// Une version attend, et l'installation n'a pas commencé.
@@ -100,6 +107,10 @@ impl Ui {
             }
             State::Loading(p) if *p < 100 => {
                 note(ui, format!("Téléchargement… {p} %"), GOLD);
+                true
+            }
+            State::Installed if self.draft != self.saved => {
+                note(ui, "La mise à jour est prête. Applique ou annule tes changements, et rec se rouvrira.", GOLD);
                 true
             }
             State::Loading(_) | State::Installed => {

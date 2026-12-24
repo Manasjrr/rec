@@ -26,16 +26,18 @@ cœur du processeur, mesuré hors jeu ([mesures](docs/ANALYSE.md)).
 - Lancement au démarrage de Windows
 - Clips rangés par jeu puis par date, avec miniatures
 
-Il faut Windows 10 ou 11 et une carte NVIDIA (AV1 : RTX 40 ou plus récente).
+Il faut Windows 10 ou 11 et une carte NVIDIA (AV1 : RTX 40 ou plus récente). Les éditions N de
+Windows ont aussi besoin du Media Feature Pack, gratuit chez Microsoft.
 
 ![Les réglages de rec : durée des clips, mémoire vive ou disque](docs/images/reglages.webp)
 
 ## Utilisation
 
 Télécharge `rec.exe` et `rec-ui.exe` depuis la
-[dernière version](https://github.com/Manasjrr/rec/releases/latest), place-les dans le même
-dossier, puis lance `rec.exe`. Au premier lancement, Windows peut afficher un avertissement :
-les programmes ne sont pas signés.
+[dernière version](https://github.com/Manasjrr/rec/releases/latest), place-les seuls dans un
+dossier à eux, par exemple `C:\rec`, puis lance `rec.exe`. Évite Téléchargements : un fichier
+piégé qui s'y trouverait pourrait être chargé à la place de ceux de Windows. Au premier
+lancement, Windows peut afficher un avertissement : les programmes ne sont pas signés.
 
 L'agent s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le
 menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossier.

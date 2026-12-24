@@ -4,10 +4,13 @@ use crate::*;
 
 const LEFT: f32 = 26.0;
 const GAP: f32 = 16.0;
+/// Hauteur du texte sous une miniature.
+const UNDER: f32 = 46.0;
 
 impl Ui {
     /// Colonne des jeux. La première étoile réunit tous les clips.
     pub fn games(&mut self, ui: &mut egui::Ui) {
+        let room = self.space(&self.saved.clips_dir.clone(), ui.ctx());
         let mut games: BTreeMap<&str, (usize, &Clip)> = BTreeMap::new();
         for c in self.clips.iter() {
             games.entry(&c.game).or_insert((0, c)).0 += 1;
@@ -24,12 +27,16 @@ impl Ui {
         let total: u64 = self.clips.iter().map(|c| c.size).sum();
         let mut open = false;
         Panel::bottom("espace").frame(Frame::NONE.inner_margin(Margin { left: 26, right: 8, top: 10, bottom: 18 })).show_separator_line(false).show(ui, |ui| {
-            let free = win::free_space(&self.saved.clips_dir).unwrap_or(0);
             ui.spacing_mut().item_spacing.y = 3.0;
             if total > 0 {
                 ui.label(RichText::new(format!("{} de clips", size_text(total))).font(text(14.0)).color(SOFT));
             }
-            ui.label(RichText::new(format!("{} libres", size_text(free))).font(text(14.0)).color(SOFT));
+            let (t, col) = match room {
+                Some(Some((free, _))) => (format!("{} libres", size_text(free)), SOFT),
+                Some(None) => ("Disque absent".into(), EMBER),
+                None => (" ".into(), SOFT),
+            };
+            ui.label(RichText::new(t).font(text(14.0)).color(col));
             ui.add_space(4.0);
             open = link(ui, "Ouvrir le dossier", 14.5, false).clicked();
         });
@@ -53,7 +60,7 @@ impl Ui {
 
     /// Couleur d'un jeu : celle de l'image de son dernier clip.
     pub fn tint_of(&self, c: &Clip) -> Color32 {
-        self.thumbs.get(&c.path).and_then(|t| t.as_ref()).map_or(SOFT, |t| t.1)
+        self.thumbs.get(&c.path).and_then(|t| t.image.as_ref()).map_or(SOFT, |t| t.1)
     }
 
     pub fn shown(&self) -> impl Iterator<Item = &Clip> {
@@ -62,11 +69,25 @@ impl Ui {
 
     fn want(&mut self, path: &Path, big: bool) {
         let map = if big { &mut self.posters } else { &mut self.thumbs };
-        if !map.contains_key(path) {
-            // `None` sert de marque d'attente : une seule demande par image.
-            map.insert(path.to_path_buf(), None);
+        if let Some(t) = map.get_mut(path) {
+            t.seen = Instant::now();
+        } else {
+            // Une image vide sert de marque d'attente : une seule demande par clip.
+            map.insert(path.to_path_buf(), Picture { image: None, seen: Instant::now() });
             let _ = self.jobs.send(Job::Thumb(path.to_path_buf(), big));
         }
+    }
+
+    /// Place libre et taille du disque de `dir`, relues à part toutes les 3 s : un disque
+    /// endormi ou un réseau coupé figerait la fenêtre. Rien avant la première réponse.
+    pub fn space(&mut self, dir: &Path, ctx: &Context) -> Option<Room> {
+        let s = self.spaces.entry(dir.to_path_buf()).or_default();
+        if !s.asked && s.at.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
+            s.asked = true;
+            let _ = self.jobs.send(Job::Space(dir.to_path_buf(), s.room));
+        }
+        ctx.request_repaint_after(Duration::from_secs(1));
+        s.room
     }
 
     pub fn library(&mut self, ui: &mut egui::Ui) {
@@ -93,10 +114,18 @@ impl Ui {
             let width = full - LEFT - 30.0;
             let cols = ((width + GAP) / if width > 1200.0 { 290.0 } else { 232.0 }).floor().max(1.0);
             let w = ((width - GAP * (cols - 1.0)) / cols).floor();
+            let tall = (w * 9.0 / 16.0).round() + UNDER;
+            let view = ui.clip_rect().expand2(vec2(0.0, tall));
             for day in shown[1..].chunk_by(|a, b| a.date == b.date) {
                 let (r, _) = ui.allocate_exact_size(vec2(full, 48.0), Sense::hover());
                 ui.painter().text(r.left_top() + vec2(LEFT, 12.0), Align2::LEFT_TOP, date_label(&day[0].date, &today), title(20.0), BONE);
                 for row in day.chunks(cols as usize) {
+                    // Rangée loin de l'écran : sa place suffit.
+                    let y = ui.cursor().top();
+                    if y > view.bottom() || y + tall < view.top() {
+                        ui.allocate_space(vec2(full, tall));
+                        continue;
+                    }
                     ui.horizontal(|ui| {
                         ui.add_space(LEFT);
                         for (i, c) in row.iter().enumerate() {
@@ -111,6 +140,10 @@ impl Ui {
             }
             ui.add_space(20.0);
         });
+        // Les images des clips passés depuis longtemps rendent leur mémoire vidéo.
+        if self.thumbs.len() > 200 {
+            self.thumbs.retain(|_, t| t.seen.elapsed() < Duration::from_secs(10));
+        }
     }
 
     fn empty(&mut self, ui: &mut egui::Ui) {
@@ -118,6 +151,16 @@ impl Ui {
         let c = r.center() - vec2(0.0, 40.0);
         let p = ui.painter();
         if !self.loaded {
+            if self.away {
+                p.text(c, Align2::CENTER_CENTER, "Le dossier des clips ne répond pas", title(28.0), BONE);
+                let t = format!("{}\nRebranche son disque : tes clips reviendront tout seuls.", self.saved.clips_dir.display());
+                let g = p.layout_job({
+                    let mut j = text::LayoutJob::simple(t, text(16.5), SOFT, 520.0);
+                    j.halign = Align::Center;
+                    j
+                });
+                p.galley(c + vec2(0.0, 34.0), g, SOFT);
+            }
             return;
         }
         star(p, c - vec2(0.0, 74.0), 20.0, GOLD, 0.7);
@@ -144,8 +187,8 @@ impl Ui {
         let iw = ((h + HEAD) * 16.0 / 9.0 * 1.06).min(r.width());
         let img = Rect::from_min_max(pos2(r.right() - iw, r.top()), r.max);
         let resp = ui.interact(img, Id::unique("affiche"), Sense::click());
-        let small = self.thumbs.get(&c.path).and_then(|t| t.as_ref()).map(|t| &t.0);
-        let tex = self.posters.get(&c.path).and_then(|t| t.as_ref()).map(|t| &t.0).or(small);
+        let small = self.thumbs.get(&c.path).and_then(|t| t.image.as_ref()).map(|t| &t.0);
+        let tex = self.posters.get(&c.path).and_then(|t| t.image.as_ref()).map(|t| &t.0).or(small);
         if let Some(t) = tex {
             // Elle monte jusque sous la barre du haut, dessinée après.
             let sky = Rect::from_min_max(img.min - vec2(0.0, HEAD), img.max);
@@ -168,6 +211,7 @@ impl Ui {
             p.circle_stroke(at, 34.0, Stroke::new(1.5, BONE.gamma_multiply(k)));
             play(p, at, 20.0, BONE.gamma_multiply(k));
         }
+        focus(p, &resp, img.shrink(8.0), 4.0);
         if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             self.play(&c.path);
         }
@@ -175,7 +219,10 @@ impl Ui {
         let x = r.left() + LEFT;
         let base = r.bottom() - 28.0;
         let max = (r.width() * 0.56).max(300.0);
-        let when = format!("{} à {}", date_label(&c.date, today), c.time.replace(':', " h "));
+        let mut when = date_label(&c.date, today);
+        if !c.time.is_empty() {
+            when += &format!(" à {}", c.time.replace(':', " h "));
+        }
         let p = ui.painter();
         let font = title(46.0);
         let name = p.layout(c.game.clone(), font, BONE, max);
@@ -193,8 +240,9 @@ impl Ui {
         p.text(pos2(x + 1.0, top + name.size().y + 10.0), Align2::LEFT_TOP, info, text(16.0), lerp_color(SOFT, BONE, 0.45));
 
         let bar = Rect::from_min_size(pos2(x, base - 38.0), vec2(max, 38.0));
-        // Un enfant à part : la suite se place sous l'image, pas sous les boutons.
-        let ui = &mut ui.new_child(UiBuilder::new().max_rect(bar).layout(Layout::left_to_right(Align::Center)));
+        // Un enfant à part : la suite se place sous l'image, pas sous les boutons. Il porte le
+        // nom du clip : un menu ouvert ne doit jamais passer à celui qui prend sa place.
+        let ui = &mut ui.new_child(UiBuilder::new().id_salt(&c.path).max_rect(bar).layout(Layout::left_to_right(Align::Center)));
         ui.spacing_mut().item_spacing.x = 10.0;
         if button(ui, "Regarder", Kind::Gold, true).clicked() {
             self.play(&c.path);
@@ -208,7 +256,13 @@ impl Ui {
 
     fn card(&mut self, ui: &mut egui::Ui, c: &Clip, w: f32) {
         let ih = (w * 9.0 / 16.0).round();
-        let (r, resp) = ui.allocate_exact_size(vec2(w, ih + 46.0), Sense::click());
+        let (_, r) = ui.allocate_space(vec2(w, ih + UNDER));
+        // Repéré par son fichier et non par sa place : quand un nouveau clip décale la grille,
+        // un menu ouvert reste sur le bon.
+        let resp = ui.interact(r, Id::unique(("clip", &c.path)), Sense::click());
+        if resp.gained_focus() {
+            resp.scroll_to_me(None);
+        }
         if !ui.is_rect_visible(r) {
             return;
         }
@@ -221,7 +275,7 @@ impl Ui {
         let p = ui.painter();
         p.rect_filled(img, 3.0, RAISED);
         match self.thumbs.get(&c.path) {
-            Some(Some(t)) => thumb(p, img, &t.0),
+            Some(Picture { image: Some(t), .. }) => thumb(p, img, &t.0),
             _ => play(p, img.center(), 18.0, veil(40)),
         }
         p.rect_stroke(img, 3.0, Stroke::new(1.0, veil(22 + (170.0 * k) as u8)), StrokeKind::Inside);
@@ -289,11 +343,17 @@ impl Ui {
             }
             ui.separator();
             if ui.button(RichText::new("Mettre à la corbeille").color(EMBER)).clicked() {
-                if library::recycle(&c.path) {
-                    Arc::make_mut(&mut self.clips).retain(|x| x.path != c.path);
-                    self.say("Clip mis à la corbeille");
-                } else {
-                    self.say("Suppression impossible : le clip est peut-être en cours de lecture");
+                match library::recycle(&c.path) {
+                    Some(true) => {
+                        Arc::make_mut(&mut self.clips).retain(|x| x.path != c.path);
+                        // Une lecture du dossier commencée avant le ferait réapparaître.
+                        self.outdated = self.scanning;
+                        self.next_scan = Instant::now();
+                        self.say("Clip mis à la corbeille");
+                    }
+                    Some(false) => self.say("Suppression impossible : le clip est peut-être en cours de lecture"),
+                    // Refusé à la question de Windows : rien à ajouter.
+                    None => {}
                 }
                 ui.close();
             }

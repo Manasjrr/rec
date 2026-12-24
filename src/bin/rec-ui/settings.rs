@@ -48,6 +48,11 @@ fn up_to(part: u64, all: u64) -> String {
     if p.starts_with("moins") { p } else { format!("jusqu'à {p}") }
 }
 
+/// Part du disque prise par `part`, si la taille du disque est connue.
+fn of_disk(part: u64, disk: u64) -> String {
+    if disk == 0 { size_text(part) } else { format!("{}, soit {}", percent(part, disk), size_text(part)) }
+}
+
 /// Mémoire vive ou disque, chiffres du PC à l'appui.
 fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
     let (size, ram) = (d.video_ring_bytes() as u64, win::total_memory());
@@ -55,7 +60,7 @@ fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
     let wear = percent(d.video_bytes(3600) * HOURS_A_YEAR, SSD_LIFE);
     let rows = [
         ("Prend sur ta mémoire vive", of(size + AGENT, ram), of(AGENT, ram)),
-        (&*format!("Prend sur ton disque {}", drive(&d.clips_dir)), "0 %".into(), of(size, disk)),
+        (&*format!("Prend sur ton disque {}", drive(&d.clips_dir)), "0 %".into(), of_disk(size, disk)),
         ("Use ton SSD, par an", "0 %".into(), format!("{wear} au plus")),
         ("Garde au maximum", duration_long(Buffer::Memory.longest()), duration_long(Buffer::Disk.longest())),
     ]
@@ -126,8 +131,9 @@ impl Ui {
     }
 
     fn page_clip(&mut self, ui: &mut egui::Ui) {
+        let room = self.space(&self.draft.clips_dir.clone(), ui.ctx());
         let d = &mut self.draft;
-        value(ui, &duration_long(d.duration_s), "par clip : ce qui vient de se passer quand tu appuies");
+        value(ui, &duration_long(d.duration_s), "par clip : ce qui vient de se passer");
         ui.add_space(6.0);
         let mut stops = vec![(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min"), (1200, "20 min")];
         if d.buffer == Buffer::Disk {
@@ -139,7 +145,7 @@ impl Ui {
         });
         note(ui, format!("Un clip pèse {} au plus.", size_text(file_size(d))), SOFT);
 
-        let (free, disk) = win::disk_space(&d.clips_dir).unwrap_or_default();
+        let (free, disk) = room.flatten().unwrap_or_default();
         let (size, ram) = (d.video_ring_bytes() as u64, win::total_memory());
         head_help(ui, "Où garder ces minutes", |ui| compare(ui, d, disk));
         let on = drive(&d.clips_dir);
@@ -174,16 +180,21 @@ impl Ui {
                 }
             }
             Buffer::Disk => {
-                // Le tampon en place compte dans la place déjà prise.
-                let held = if self.saved.buffer == Buffer::Disk { self.saved.video_ring_bytes() as u64 } else { 0 };
-                if free + held < size + (2 << 30) {
+                // Le tampon en place compte dans la place déjà prise, s'il est sur ce disque.
+                let here = self.saved.buffer == Buffer::Disk && drive(&self.saved.clips_dir) == on;
+                let held = if here { self.saved.video_ring_bytes() as u64 } else { 0 };
+                if disk > 0 && free + held < size + (2 << 30) {
                     note(ui, format!("Il n'y a pas assez de place libre sur {on} : réduis la durée, ou change de dossier."), EMBER);
                 }
             }
         }
 
         head(ui, "Enregistrer l'écran en entier");
-        note(ui, format!("Une heure d'enregistrement pèse {} au plus, soit {} de la place libre sur {on}.", size_text(hour), percent(hour, free)), SOFT);
+        let part = if free > 0 { format!(", soit {} de la place libre sur {on}", percent(hour, free)) } else { String::new() };
+        note(ui, format!("Une heure d'enregistrement pèse {} au plus{part}.", size_text(hour)), SOFT);
+        if room == Some(None) {
+            note(ui, "Le dossier des clips ne répond pas : rebranche son disque, ou change de dossier.", EMBER);
+        }
     }
 
     fn page_keys(&mut self, ui: &mut egui::Ui) {
@@ -233,7 +244,7 @@ impl Ui {
         let (t, col) = if waiting {
             ("Appuie sur ce que tu veux. Échap pour annuler.", GOLD)
         } else if self.refused(a) && key == self.saved.key(a) {
-            ("Déjà pris par un autre logiciel. Clique pour en choisir un autre.", EMBER)
+            ("Déjà pris ailleurs. Clique pour le changer.", EMBER)
         } else if key.is_set() {
             ("Clique pour le changer", SOFT)
         } else {
@@ -263,6 +274,14 @@ impl Ui {
     }
 
     fn page_image(&mut self, ui: &mut egui::Ui) {
+        // Un écran branché ou réglé autrement pendant que la page est ouverte.
+        if self.screens_at.elapsed() > Duration::from_secs(3) {
+            self.screens_at = Instant::now();
+            let now = screens();
+            if !now.is_empty() {
+                self.monitors = now;
+            }
+        }
         let d = &mut self.draft;
         let current = self.monitors.iter().find(|m| m.name == d.monitor).or(self.monitors.iter().find(|m| m.primary));
         let size = current.map_or((1920, 1080), |m| (m.width, m.height));
@@ -306,9 +325,14 @@ impl Ui {
         ui.horizontal_wrapped(|ui| {
             for h in [0, 1440, 1080, 900, 720, 480] {
                 if h < size.1 {
-                    let (w, h2) = output_size(size.0, size.1, h);
-                    let t = if h == 0 { format!("{w} × {h2}, comme l'écran") } else { format!("{w} × {h2}") };
-                    if choice(ui, &t, d.height == h) {
+                    let (w, h2) = output_size(size.0, size.1, h, d.codec);
+                    let t = match h {
+                        0 if (w, h2) == (size.0 & !1, size.1 & !1) => format!("{w} × {h2}, comme l'écran"),
+                        0 => format!("{w} × {h2}, le plus grand en H.264"),
+                        _ => format!("{w} × {h2}"),
+                    };
+                    // Une définition plus haute que l'écran revient à celle de l'écran.
+                    if choice(ui, &t, d.height == h || h == 0 && d.height >= size.1) {
                         d.height = h;
                     }
                 }
@@ -403,7 +427,7 @@ impl Ui {
         p.rect_filled(bar, 2.0, veil(36));
         p.rect_filled(Rect::from_min_size(bar.min, vec2(320.0 * e.level, 4.0)), 2.0, GOLD);
         let mute = e.heard.is_some_and(|h| h.elapsed() > Duration::from_secs(4));
-        let t = if mute { "Rien reçu : vérifie qu'il n'est pas coupé sur le casque" } else { "Parle pour voir s'il t'entend" };
+        let t = if mute { "Rien reçu : est-il coupé sur le casque ?" } else { "Parle pour voir s'il t'entend" };
         line(p, pos2(bar.right() + 16.0, y), Align2::LEFT_CENTER, t, text(14.5), if mute { EMBER } else { SOFT }, r.right() - bar.right() - 16.0 + 60.0);
     }
 

@@ -50,7 +50,8 @@ struct Program {
     /// Heure de création : Windows réutilise les numéros de processus.
     born: Option<(u32, u32)>,
     path: String,
-    product: Option<String>,
+    /// Rien avant d'avoir été demandé ; beaucoup de programmes n'en ont pas.
+    product: Option<Option<String>>,
 }
 
 fn program(pid: u32, seen: &mut Option<Program>) -> Option<&mut Program> {
@@ -76,6 +77,10 @@ fn fullscreen(h: HWND) -> bool {
         let mut class = [0u16; 64];
         GetClassNameW(h, &mut class);
         if matches!(from_wide(&class).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd") {
+            return false;
+        }
+        // Une fenêtre agrandie déborde un peu de l'écran ; sa barre de titre la trahit.
+        if IsZoomed(h).as_bool() && GetWindowLongW(h, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0 {
             return false;
         }
         let mut r = RECT::default();
@@ -184,10 +189,7 @@ fn foreground(seen: &mut Option<Program>) -> Option<String> {
     let mut pid = 0;
     unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
     let p = program(pid, seen)?;
-    let product = || {
-        p.product = p.product.take().or_else(|| product_name(&p.path));
-        p.product.clone()
-    };
+    let product = || p.product.get_or_insert_with(|| product_name(&p.path)).clone();
     identify(&p.path, &title_of(h), fullscreen(h), product).map(|n| sanitize(&n))
 }
 
@@ -261,11 +263,11 @@ mod tests {
         let mut seen = None;
         assert_eq!(program(me, &mut seen).unwrap().path, exe);
         // Gardé tant que c'est le même processus…
-        seen.as_mut().unwrap().product = Some("gardé".into());
-        assert_eq!(program(me, &mut seen).unwrap().product.as_deref(), Some("gardé"));
+        seen.as_mut().unwrap().product = Some(None);
+        assert_eq!(program(me, &mut seen).unwrap().product, Some(None));
         // … et relu si le numéro a été repris par un autre.
         seen.as_mut().unwrap().born = Some((0, 0));
         let p = program(me, &mut seen).unwrap();
-        assert_eq!((p.path.as_str(), p.product.as_deref()), (exe.as_str(), None));
+        assert_eq!((p.path.as_str(), &p.product), (exe.as_str(), &None));
     }
 }

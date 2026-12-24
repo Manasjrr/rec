@@ -44,7 +44,7 @@ impl Keys {
             }
             if k.is_mouse() {
                 mouse.push((i, k));
-            } else if unsafe { RegisterHotKey(Some(h), i as i32 + 1, HOT_KEY_MODIFIERS(k.mods) | MOD_NOREPEAT, k.vk) }.is_err() {
+            } else if !reserve(h, i, k) {
                 self.refused |= 1 << i;
             }
         }
@@ -67,15 +67,27 @@ impl Keys {
     /// Reprend après une suspension oubliée, et retente ce qu'un autre logiciel a pu rendre.
     pub fn tick(&mut self, h: HWND, cfg: &Config) {
         let t = now();
-        let back = self.off_until != 0 && t > self.off_until;
-        if back || self.off_until == 0 && self.refused != 0 && t > self.retry_at {
-            let before = self.refused;
-            self.set(h, cfg);
-            if before != 0 && self.refused == 0 {
+        if self.off_until != 0 {
+            if t > self.off_until {
+                self.set(h, cfg);
+            }
+        } else if self.refused != 0 && t > self.retry_at {
+            self.retry_at = t + 30 * SECOND;
+            // Ceux qui marchent ne sont pas touchés : un appui à cet instant serait perdu.
+            for (i, a) in Action::ALL.into_iter().enumerate() {
+                if self.refused >> i & 1 != 0 && reserve(h, i, cfg.key(a)) {
+                    self.refused &= !(1 << i);
+                }
+            }
+            if self.refused == 0 {
                 log("raccourcis de nouveau disponibles");
             }
         }
     }
+}
+
+fn reserve(h: HWND, i: usize, k: Hotkey) -> bool {
+    unsafe { RegisterHotKey(Some(h), i as i32 + 1, HOT_KEY_MODIFIERS(k.mods) | MOD_NOREPEAT, k.vk) }.is_ok()
 }
 
 /// Raccourci à déclencher quand ce bouton s'enfonce : celui dont toutes les touches sont

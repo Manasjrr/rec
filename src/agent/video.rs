@@ -1,11 +1,11 @@
 //! Capture de l'écran et encodage. L'image ne quitte jamais la carte graphique.
 use super::Shared;
-use crate::config::Config;
+use crate::config::{Codec, Config};
 use crate::nvenc::{bitstream, Encoder, Params, SURFACES};
 use crate::win::{self, now};
 use std::sync::atomic::Ordering::Relaxed;
 use windows::core::{w, Interface, Result as WResult};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, RECT};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, HANDLE, HMODULE, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -114,6 +114,37 @@ fn decode_shape(i: &DXGI_OUTDUPL_POINTER_SHAPE_INFO, d: &[u8]) -> (u32, u32, Vec
         }
     }
     (w, h, normal, invert)
+}
+
+/// Tourne une image vers la gauche de `rot` quarts de tour. Windows livre l'image d'un écran
+/// pivoté telle que la dalle l'affiche, mais le curseur droit : il faut le coucher aussi.
+fn turned(w: u32, h: u32, px: &[u8], rot: u32) -> (u32, u32, Vec<u8>) {
+    let (tw, th) = if rot % 2 == 1 { (h, w) } else { (w, h) };
+    let mut out = Vec::with_capacity(px.len());
+    for v in 0..th {
+        for u in 0..tw {
+            let (x, y) = match rot {
+                1 => (w - 1 - v, u),
+                2 => (w - 1 - u, h - 1 - v),
+                3 => (v, h - 1 - u),
+                _ => (u, v),
+            };
+            let o = ((y * w + x) * 4) as usize;
+            out.extend_from_slice(&px[o..o + 4]);
+        }
+    }
+    (tw, th, out)
+}
+
+/// Place d'un curseur déjà tourné sur l'image couchée, d'après sa position sur le bureau.
+fn turned_pos(desk: (u32, u32), size: (u32, u32), pos: (i32, i32), rot: u32) -> (i32, i32) {
+    let (right, bottom) = (desk.0 as i32 - size.0 as i32, desk.1 as i32 - size.1 as i32);
+    match rot {
+        1 => (pos.1, bottom - pos.0),
+        2 => (right - pos.0, bottom - pos.1),
+        3 => (right - pos.1, pos.0),
+        _ => pos,
+    }
 }
 
 struct CursorPainter {
@@ -280,6 +311,8 @@ impl Desk {
 /// Tout ce qui dépend de la taille de l'écran source.
 struct Source {
     desk: Desk,
+    /// Quarts de tour de l'écran, vers la droite.
+    rot: u32,
     vp: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
     outs: Vec<ID3D11VideoProcessorOutputView>,
@@ -320,7 +353,7 @@ impl Gpu {
         }
     }
 
-    fn source(&self, w: u32, h: u32, out: (u32, u32), nv12: &[ID3D11Texture2D]) -> WResult<Source> {
+    fn source(&self, w: u32, h: u32, rot: u32, out: (u32, u32), nv12: &[ID3D11Texture2D]) -> WResult<Source> {
         let desk = Desk::new(&self.dev, w, h)?;
         unsafe {
             let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -356,7 +389,11 @@ impl Gpu {
             self.vctx.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
             self.vctx.VideoProcessorSetStreamColorSpace1(&vp, 0, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
             self.vctx.VideoProcessorSetOutputColorSpace1(&vp, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+            if rot != 0 {
+                self.vctx.VideoProcessorSetStreamRotation(&vp, 0, true, D3D11_VIDEO_PROCESSOR_ROTATION(rot as i32));
+            }
             // Proportions conservées si le jeu change la définition de l'écran.
+            let (w, h) = if rot % 2 == 1 { (h, w) } else { (w, h) };
             let k = (out.0 as f64 / w as f64).min(out.1 as f64 / h as f64);
             let (dw, dh) = (
                 ((w as f64 * k).round() as i32).min(out.0 as i32),
@@ -365,7 +402,7 @@ impl Gpu {
             let (dx, dy) = ((out.0 as i32 - dw) / 2, (out.1 as i32 - dh) / 2);
             let dst = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
             self.vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
-            Ok(Source { desk, vp, input: input.unwrap(), outs })
+            Ok(Source { desk, rot, vp, input: input.unwrap(), outs })
         }
     }
 
@@ -440,6 +477,13 @@ struct Grabber {
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
     retry_at: i64,
+    /// Quarts de tour de l'écran, vers la droite.
+    rot: u32,
+    /// Depuis quand la capture est ouverte, et depuis quand Windows la refuse.
+    opened: i64,
+    lost: Option<i64>,
+    /// Prend aussi une image que Windows dit vide.
+    any: bool,
     show_cursor: bool,
     pos: (i32, i32),
     visible: bool,
@@ -456,11 +500,26 @@ impl Grabber {
                 return Ok(false);
             }
             match unsafe { self.output.DuplicateOutput(&gpu.dev) } {
-                Ok(d) => self.dup = Some(d),
+                Ok(d) => {
+                    let rot = (unsafe { d.GetDesc() }.Rotation.0 - 1).clamp(0, 3) as u32;
+                    if rot != self.rot {
+                        (self.rot, self.shape) = (rot, None);
+                    }
+                    (self.opened, self.lost) = (now(), None);
+                    self.dup = Some(d);
+                }
                 Err(e) => {
                     unsafe { gpu.dev.GetDeviceRemovedReason() }?;
-                    self.retry_at = now() + 2_500_000;
-                    if e.code() == DXGI_ERROR_UNSUPPORTED || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE {
+                    let t = now();
+                    self.retry_at = t + 2_500_000;
+                    if e.code() == E_ACCESSDENIED || e.code() == DXGI_ERROR_SESSION_DISCONNECTED {
+                        self.lost = None;
+                        return Ok(false);
+                    }
+                    // Un changement de mode provoque des refus passagers : repartir tout de
+                    // suite viderait la mémoire et couperait l'enregistrement en deux.
+                    let refused = e.code() == DXGI_ERROR_UNSUPPORTED || e.code() == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+                    if refused && src.is_none() || t - *self.lost.get_or_insert(t) > 100_000_000 {
                         return Err(format!("capture de l'écran refusée : {e}").into());
                     }
                     return Ok(false);
@@ -475,6 +534,9 @@ impl Grabber {
                 unsafe { gpu.dev.GetDeviceRemovedReason() }?;
                 self.dup = None;
                 self.retry_at = 0;
+            } else if src.is_none() && !self.any && now() - self.opened > 10_000_000 {
+                // Écran parfaitement immobile : on reprend du début, sans être difficile.
+                (self.dup, self.any) = (None, true);
             }
             return Ok(false);
         }
@@ -495,12 +557,13 @@ impl Grabber {
         nv12: &[ID3D11Texture2D],
     ) -> Result<bool, Error> {
         let mut changed = false;
-        if let (true, Some(res)) = (info.LastPresentTime != 0 || src.is_none(), res) {
+        // Sans heure de présentation, l'image est vide : presque toujours la première.
+        if let (true, Some(res)) = (info.LastPresentTime != 0 || src.is_none() && self.any, res) {
             let tex: ID3D11Texture2D = res.cast()?;
             let mut d = D3D11_TEXTURE2D_DESC::default();
             unsafe { tex.GetDesc(&mut d) };
-            if src.as_ref().is_none_or(|s| (s.desk.w, s.desk.h) != (d.Width, d.Height)) {
-                *src = Some(gpu.source(d.Width, d.Height, out, nv12)?);
+            if src.as_ref().is_none_or(|s| (s.desk.w, s.desk.h, s.rot) != (d.Width, d.Height, self.rot)) {
+                *src = Some(gpu.source(d.Width, d.Height, self.rot, out, nv12)?);
             }
             src.as_mut().unwrap().desk.update(&gpu.ctx, &tex);
             changed = true;
@@ -519,19 +582,27 @@ impl Grabber {
             self.shape_buf.resize(info.PointerShapeBufferSize as usize, 0);
             let mut need = 0;
             let mut si = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
-            unsafe {
+            let r = unsafe {
                 dup.GetFramePointerShape(
                     self.shape_buf.len() as u32,
                     self.shape_buf.as_mut_ptr().cast(),
                     &mut need,
                     &mut si,
-                )?
+                )
             };
+            if r.is_err() {
+                // Le bureau vient de changer : la capture se rouvre, sans rien perdre d'autre.
+                unsafe { gpu.dev.GetDeviceRemovedReason() }?;
+                self.dup = None;
+                return Ok(changed);
+            }
             let (w, h, normal, invert) = decode_shape(&si, &self.shape_buf);
+            let (tw, th, normal) = turned(w, h, &normal, self.rot);
+            let (.., invert) = turned(w, h, &invert, self.rot);
             self.shape = Some(Shape {
-                size: (w, h),
-                normal: gpu.view(w, h, &normal)?,
-                invert: gpu.view(w, h, &invert)?,
+                size: (tw, th),
+                normal: gpu.view(tw, th, &normal)?,
+                invert: gpu.view(tw, th, &invert)?,
             });
             changed |= self.visible;
         }
@@ -539,8 +610,19 @@ impl Grabber {
     }
 }
 
-/// Définition de sortie : jamais agrandie, toujours paire.
-pub fn output_size(w: u32, h: u32, wanted: u32) -> (u32, u32) {
+/// Définition de sortie : jamais agrandie, toujours paire. En H.264, les cartes NVIDIA
+/// s'arrêtent à 4096 pixels : un écran plus large est réduit, au lieu de ne rien enregistrer.
+pub fn output_size(w: u32, h: u32, wanted: u32, codec: Codec) -> (u32, u32) {
+    let out = scaled(w, h, wanted);
+    let long = out.0.max(out.1);
+    if codec == Codec::H264 && long > 4096 {
+        let (w, h) = scaled(w, h, (out.1 as u64 * 4096 / long as u64) as u32);
+        return (w.min(4096), h.min(4096));
+    }
+    out
+}
+
+fn scaled(w: u32, h: u32, wanted: u32) -> (u32, u32) {
     if wanted == 0 || wanted >= h {
         return (w & !1, h & !1);
     }
@@ -553,7 +635,12 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
     let mons = win::monitors()?;
     let mon = wanted(cfg, &mons).ok_or("aucun écran détecté")?;
     let gpu = Gpu::new(&mon.adapter)?;
-    let out = output_size(mon.width, mon.height, cfg.height);
+    // Un jeu a pu changer la définition juste avant : celle du bureau compte, si elle est plus
+    // grande, sinon tous les clips suivants resteraient petits.
+    let (w, h) = win::lasting_size(&mon.name)
+        .filter(|(w, h)| (*w > mon.width || *h > mon.height) && (w > h) == (mon.width > mon.height))
+        .unwrap_or((mon.width, mon.height));
+    let out = output_size(w, h, cfg.height, cfg.codec);
     let mut enc = Encoder::new(
         &gpu.dev,
         &Params { width: out.0, height: out.1, fps: cfg.fps, codec: cfg.codec, bitrate_mbps: cfg.bitrate_mbps },
@@ -570,6 +657,10 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         output: mon.output.clone(),
         dup: None,
         retry_at: 0,
+        rot: 0,
+        opened: 0,
+        lost: None,
+        any: false,
         show_cursor: cfg.cursor,
         pos: (0, 0),
         visible: false,
@@ -595,7 +686,12 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         screens.follow(cfg, &mon.name, &mut grabber.output)?;
         if grabber.grab(&gpu, &mut src, out, &nv12)? || current.is_none() {
             if let (Some(s), Some(free)) = (&mut src, enc.free_surface()) {
-                let cursor = grabber.shape.as_ref().filter(|_| grabber.visible).map(|c| (c, grabber.pos));
+                let size = (s.desk.w, s.desk.h);
+                let cursor = grabber
+                    .shape
+                    .as_ref()
+                    .filter(|_| grabber.visible)
+                    .map(|c| (c, turned_pos(size, c.size, grabber.pos, s.rot)));
                 s.desk.set_cursor(&gpu.dev, &gpu.ctx, &painter, cursor)?;
                 gpu.convert(s, free)?;
                 current = Some(free);
@@ -625,11 +721,87 @@ mod tests {
 
     #[test]
     fn tailles_de_sortie() {
-        assert_eq!(output_size(1920, 1080, 0), (1920, 1080));
-        assert_eq!(output_size(1920, 1080, 720), (1280, 720));
-        assert_eq!(output_size(1920, 1080, 1440), (1920, 1080));
-        assert_eq!(output_size(3440, 1440, 1080), (2580, 1080));
-        assert_eq!(output_size(1366, 768, 0), (1366, 768));
+        let size = |w, h, wanted| output_size(w, h, wanted, Codec::H264);
+        assert_eq!(size(1920, 1080, 0), (1920, 1080));
+        assert_eq!(size(1920, 1080, 720), (1280, 720));
+        assert_eq!(size(1920, 1080, 1440), (1920, 1080));
+        assert_eq!(size(3440, 1440, 1080), (2580, 1080));
+        assert_eq!(size(1366, 768, 0), (1366, 768));
+        assert_eq!(size(3840, 2160, 0), (3840, 2160));
+        // Plus large que ce que le H.264 accepte.
+        assert_eq!(size(5120, 1440, 0), (4096, 1152));
+        assert_eq!(size(2880, 5120, 0), (2304, 4096));
+        assert_eq!(output_size(5120, 1440, 0, Codec::Hevc), (5120, 1440));
+        for w in 4097..5200 {
+            let (a, b) = size(w, 1440, 0);
+            assert!(a <= 4096 && b <= 4096 && a % 2 == 0 && b % 2 == 0, "{w} : {a} x {b}");
+        }
+    }
+
+    /// Chaque point du curseur, couché puis redressé avec l'écran, retombe où il était.
+    #[test]
+    fn curseur_sur_un_ecran_pivote() {
+        let (w, h) = (3u32, 5u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+        let desk = (40u32, 24u32);
+        for rot in 0..4 {
+            let (tw, th, t) = turned(w, h, &px, rot);
+            for pos in [(7, 9), (-2, 1), (20, 20)] {
+                let at = turned_pos(desk, (tw, th), pos, rot);
+                for (n, p) in t.chunks_exact(4).enumerate() {
+                    let (x, y) = (at.0 + n as i32 % tw as i32, at.1 + n as i32 / tw as i32);
+                    // De la dalle au bureau, comme le décrit Microsoft pour les zones modifiées.
+                    let (dx, dy) = match rot {
+                        1 => (desk.1 as i32 - 1 - y, x),
+                        2 => (desk.0 as i32 - 1 - x, desk.1 as i32 - 1 - y),
+                        3 => (y, desk.0 as i32 - 1 - x),
+                        _ => (x, y),
+                    };
+                    let i = p[0] as i32;
+                    assert_eq!((dx, dy), (pos.0 + i % w as i32, pos.1 + i / w as i32), "rotation {rot}");
+                }
+            }
+        }
+    }
+
+    /// `cargo test pivote -- --ignored` : l'image tournée par la carte graphique.
+    #[test]
+    #[ignore = "demande une carte graphique"]
+    fn image_d_un_ecran_pivote() {
+        let gpu = Gpu::new(&win::monitors().unwrap()[0].adapter).unwrap();
+        // Un seul coin clair, en haut à gauche de la dalle.
+        let (w, h) = (256u32, 128u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| if i % w < w / 2 && i / w < h / 2 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let image = texture(&gpu.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, Some(&px)).unwrap();
+        for (rot, corner) in [(0, 0), (1, 1), (2, 3), (3, 2)] {
+            let out = if rot % 2 == 1 { (h, w) } else { (w, h) };
+            let nv12 = texture(&gpu.dev, out.0, out.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, None).unwrap();
+            let s = gpu.source(w, h, rot, out, std::slice::from_ref(&nv12)).unwrap();
+            unsafe { gpu.ctx.CopyResource(&s.desk.tex, &image) };
+            gpu.convert(&s, 0).unwrap();
+            let y = luma(&gpu.dev, &gpu.ctx, &nv12);
+            let light = [(1, 1), (3, 1), (1, 3), (3, 3)].map(|(a, b)| y[(out.1 * b / 4 * out.0 + out.0 * a / 4) as usize] > 128);
+            assert_eq!(light, [0, 1, 2, 3].map(|c| c == corner), "rotation {rot}");
+        }
+    }
+
+    /// Luminosité de chaque pixel d'une texture NV12.
+    fn luma(dev: &ID3D11Device, c: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Vec<u8> {
+        unsafe {
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            t.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.CPUAccessFlags) = (D3D11_USAGE_STAGING, 0, D3D11_CPU_ACCESS_READ.0 as u32);
+            let mut s = None;
+            dev.CreateTexture2D(&d, None, Some(&mut s)).unwrap();
+            let s = s.unwrap();
+            c.CopyResource(&s, t);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            c.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
+            let row = |y| std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), d.Width as usize);
+            let o = (0..d.Height as usize).flat_map(|y| row(y).to_vec()).collect();
+            c.Unmap(&s, 0);
+            o
+        }
     }
 
     /// Lit une texture BGRA depuis la mémoire vidéo.

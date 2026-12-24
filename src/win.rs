@@ -120,6 +120,14 @@ pub fn monitors() -> windows::core::Result<Vec<Monitor>> {
     Ok(v)
 }
 
+/// Définition choisie dans Windows pour cet écran, même si un jeu l'a changée en ce moment.
+pub fn lasting_size(name: &str) -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_REGISTRY_SETTINGS};
+    let mut m = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let ok = unsafe { EnumDisplaySettingsW(PCWSTR(wide(name).as_ptr()), ENUM_REGISTRY_SETTINGS, &mut m) }.as_bool();
+    (ok && m.dmPelsWidth > 0 && m.dmPelsHeight > 0).then_some((m.dmPelsWidth, m.dmPelsHeight))
+}
+
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 
 /// Ajoute ou retire l'agent du démarrage de la session.
@@ -172,11 +180,15 @@ impl Only {
             let h = CreateEventW(None, false, false, PCWSTR(name.as_ptr()));
             (GetLastError() == ERROR_ALREADY_EXISTS, h)
         };
-        for _ in 0..100 {
+        let mut tries = 0;
+        loop {
             let ((taken, a), (_, b)) = (event(0), event(1));
             // Sans ces événements, mieux vaut deux fenêtres qu'aucune.
             let asks = [a.unwrap_or_default(), b.unwrap_or_default()];
-            if !taken {
+            tries += 1;
+            // Après une mise à jour, une ancienne fenêtre qui s'attarde ne doit pas laisser
+            // l'utilisateur sans rien.
+            if !taken || replace && tries == 100 {
                 return Some(Self { asks });
             }
             unsafe {
@@ -191,7 +203,6 @@ impl Only {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        None
     }
 
     /// Bloque jusqu'à la prochaine demande ; vrai si elle vise les réglages.
@@ -208,9 +219,11 @@ impl Only {
 pub fn log(msg: impl AsRef<str>) {
     use std::io::Write;
     let path = crate::config::home().join("rec.log");
-    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024);
-    let f = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(path);
-    if let Ok(mut f) = f {
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
+        // Un seul ancien journal : de quoi comprendre une panne sans grossir.
+        let _ = std::fs::rename(&path, path.with_extension("ancien.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let t = local_time();
         let _ = writeln!(f, "{} {} {}", t.date(), t.clock(":"), msg.as_ref());
     }

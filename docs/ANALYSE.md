@@ -69,7 +69,8 @@ Débit x durée / 8, vidéo seule. Le son ajoute environ 3 Mo pour 2 minutes.
 C'est le tampon, et non le langage, qui domine la mémoire. L'application s'autorise
 environ 15 % de plus pour les pics de débit et l'image clé qui précède le clip. C'est un
 plafond : la mémoire est prise au besoin, et ce qui dépasse la durée choisie de plus de
-10 secondes est rendu à Windows.
+2 secondes est rendu à Windows. Pendant une sauvegarde, rien ne s'efface : le tampon peut
+alors grandir de 20 secondes, le temps qu'un disque endormi se réveille.
 
 Réglage par défaut : H.264 1080p 60 i/s à 20 Mb/s sur 2 minutes. HEVC est plus
 efficace, mais Windows ne le lit pas sans extension ; il reste proposé en option,
@@ -88,7 +89,19 @@ par jour, cela fait 2,4 % par an des 600 To garantis pour un SSD courant de 1 To
 
 Il recopie les paquets du tampon au fur et à mesure, sans second encodage. L'index du
 MP4 s'écrit à la fin. Un journal à côté du fichier permet de le reconstruire après un
-plantage. L'enregistrement s'arrête de lui-même s'il reste moins de 1 Go sur le disque.
+plantage ou une coupure de courant ; ce qui n'était pas arrivé jusqu'au disque est écarté.
+L'enregistrement s'arrête de lui-même s'il reste moins de 1 Go sur le disque.
+
+### Son et image ensemble
+
+L'horloge d'une carte son n'avance pas exactement comme celle du PC. L'écart, mesuré en
+continu, est rattrapé un échantillon à la fois, là où le son est le plus plat : ni coupure ni
+décalage, même après des heures.
+
+### Écrans particuliers
+
+Un écran pivoté est redressé par la carte graphique. En H.264, les cartes NVIDIA s'arrêtent à
+4096 pixels : un écran plus large est réduit à cette taille, HEVC le garde entier.
 
 ### Raccourcis
 
@@ -125,7 +138,7 @@ une vidéo en lecture.
 | Mémoire vidéo | 98 Mo |
 | GPU, partie 3D | 3 % |
 | Encodeur NVENC | 19 % |
-| Taille de l'agent | 0,6 Mo |
+| Taille de l'agent | 0,9 Mo |
 
 | Vérification | Résultat |
 |---|---|
