@@ -56,15 +56,7 @@ struct Engine {
 
 impl Engine {
     fn start(cfg: &Config) -> Result<Self, String> {
-        let store = if cfg.buffer == Buffer::Disk {
-            let need = cfg.video_ring_bytes() as u64 + (2 << 30);
-            if win::free_space(&cfg.clips_dir).is_some_and(|f| f < need) {
-                return Err("pas assez de place sur le disque des clips. Réduis la durée ou garde-la en mémoire vive.".into());
-            }
-            Some(Store::open(&cfg.clips_dir).map_err(|e| format!("tampon sur disque impossible : {e}"))?)
-        } else {
-            None
-        };
+        let store = shelf(cfg)?;
         let audio_bytes = AUDIO_BITRATE as usize / 8 * (cfg.duration_s + 6 + SLOW_DISK) as usize * 5 / 4;
         let sh = Arc::new(Shared {
             t0: now(),
@@ -119,6 +111,31 @@ impl Engine {
         let span = m.next().map_or(0, |a| m.next_back().map_or(0, |b| b.time - a.time));
         ((span / self.sh.fps as i64) as u32).min(self.sh.duration_s)
     }
+}
+
+/// Tampon sur disque, si c'est le réglage. Un disque plein ou débranché n'empêche pas
+/// d'enregistrer : les minutes restent en mémoire vive quand elles y tiennent à l'aise.
+fn shelf(cfg: &Config) -> Result<Option<Store>, String> {
+    if cfg.buffer == Buffer::Memory {
+        return Ok(None);
+    }
+    let size = cfg.video_ring_bytes() as u64;
+    let e = if win::free_space(&cfg.clips_dir).is_some_and(|f| f < size + (2 << 30)) {
+        "pas assez de place sur le disque des clips. Réduis la durée ou garde-la en mémoire vive.".to_string()
+    } else {
+        match Store::open(&cfg.clips_dir) {
+            Ok(s) => return Ok(Some(s)),
+            Err(e) => format!("tampon sur disque impossible : {e}"),
+        }
+    };
+    if cfg.duration_s > Buffer::Memory.longest() || size > win::total_memory() / 4 {
+        return Err(e);
+    }
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if !SAID.swap(true, Relaxed) {
+        log(format!("minutes gardées en mémoire vive en attendant : {e}"));
+    }
+    Ok(None)
 }
 
 /// Secondes de vidéo gardées en plus pendant une sauvegarde, le temps qu'un disque se réveille.

@@ -84,7 +84,7 @@ fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
         }
     });
     ui.add_space(8.0);
-    line(ui, "Dans le doute, garde Mémoire vive.", 15.5, GOLD);
+    line(ui, "Dans le doute, garde Disque : c'est le plus léger pour ton PC.", 15.5, GOLD);
     line(ui, "Usure estimée pour un SSD de 1 To garanti 600 To, avec le PC allumé 4 h par jour.", 13.5, SOFT);
 }
 
@@ -184,7 +184,8 @@ impl Ui {
                 let here = self.saved.buffer == Buffer::Disk && drive(&self.saved.clips_dir) == on;
                 let held = if here { self.saved.video_ring_bytes() as u64 } else { 0 };
                 if disk > 0 && free + held < size + (2 << 30) {
-                    note(ui, format!("Il n'y a pas assez de place libre sur {on} : réduis la durée, ou change de dossier."), EMBER);
+                    let now = if d.duration_s <= Buffer::Memory.longest() && size <= ram / 4 { " En attendant, rec se sert de la mémoire vive." } else { "" };
+                    note(ui, format!("Il n'y a pas assez de place libre sur {on} : réduis la durée, ou change de dossier.{now}"), EMBER);
                 }
             }
         }

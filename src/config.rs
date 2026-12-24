@@ -101,7 +101,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             duration_s: 120,
-            buffer: Buffer::Memory,
+            buffer: Buffer::Disk,
             height: 0,
             fps: 60,
             codec: Codec::H264,
@@ -280,6 +280,14 @@ mod tests {
         assert_eq!(c.hotkey, Hotkey { mods: 2, vk: 120 });
         assert!(!c.film_hotkey.is_set() && !c.short_hotkey.is_set());
         assert!(c.updates && c.short_s == 30);
+    }
+
+    /// Sans choix enregistré, le mode le plus léger en mémoire. Un choix fait est gardé.
+    #[test]
+    fn disque_par_defaut() {
+        let read = |t: &str| serde_json::from_str::<Config>(t).unwrap().buffer;
+        assert!(read(r#"{"duration_s":120}"#) == Buffer::Disk);
+        assert!(read(r#"{"buffer":"Memory"}"#) == Buffer::Memory);
     }
 
     /// Une partie très animée, au débit maximal d'un bout à l'autre, garde toute la durée.

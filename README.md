@@ -18,7 +18,7 @@ cœur du processeur, mesuré hors jeu ([mesures](docs/ANALYSE.md)).
 - Enregistrement du début à la fin : Ctrl + F9 pour commencer, puis pour arrêter. Les clips
   restent possibles pendant ce temps, et si rec plante, l'enregistrement
   est récupéré au lancement
-- Minutes gardées en mémoire vive (10 s à 20 min) ou sur le disque (jusqu'à 1 h)
+- Minutes gardées sur le disque (10 s à 1 h) ou en mémoire vive (jusqu'à 20 min)
 - Définition, images par seconde, débit et format (H.264, HEVC, AV1) réglables
 - Raccourcis au choix, au clavier ou avec les boutons de la souris : clip, clip court,
   enregistrement, pause, ouvrir rec

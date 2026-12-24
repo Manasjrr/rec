@@ -52,7 +52,7 @@ programme censé tourner toute la journée profite des garanties sur la mémoire
 | Compatibilité anti-triche | aucune injection dans les jeux | seul l'écran composé par Windows est lu |
 | Encodage | NVENC en direct, Media Foundation pour AMD et Intel (H.264, HEVC, AV1) | circuit dédié, processeur au repos |
 | Son | WASAPI : son du PC ; micro en option, mélangé ou sur sa piste | natif, resynchronisé sur l'horloge de l'image |
-| Tampon | paquets déjà compressés, en mémoire vive | aucune écriture disque tant qu'aucun clip n'est demandé |
+| Tampon | paquets déjà compressés, sur disque ; en mémoire vive au choix | 160 Mo de mémoire au lieu de 650 en jeu |
 | Sauvegarde | copie des paquets dans un MP4 | pas de réencodage, donc pas de perte |
 | Interface | processus séparé, lancé à la demande | coût nul une fois la fenêtre fermée |
 
@@ -79,12 +79,15 @@ comme AV1.
 
 ### Tampon sur disque
 
-En option, les paquets vont dans un fichier temporaire, sur le disque des clips. Un fil
+C'est le réglage d'origine. Les paquets vont dans un fichier temporaire, sur le disque des clips. Un fil
 séparé écrit des blocs de 1 Mo : la capture n'attend jamais le disque. Windows efface le
 fichier dès que l'agent s'arrête, même brutalement. La durée peut alors monter à 1 heure.
 
-En contrepartie, le disque écrit sans arrêt : au plus 9,9 Go par heure à 22 Mb/s. À 4 heures
-par jour, cela fait 2,4 % par an des 600 To garantis pour un SSD courant de 1 To.
+En contrepartie, le disque écrit sans arrêt : au plus 14,9 Go par heure à 22 Mb/s. À 4 heures
+par jour, cela fait 3,6 % par an des 600 To garantis pour un SSD courant de 1 To.
+
+Si le disque est plein ou débranché, les minutes restent en mémoire vive, tant qu'elles
+prennent moins du quart de celle du PC : mieux vaut ça que ne rien enregistrer.
 
 ### Enregistrement du début à la fin
 
@@ -199,5 +202,16 @@ d'un seul passage de 4 à 6 s :
 | Tampon disque de 15 s ayant fait plusieurs tours, processeur saturé et écriture intense | clip et enregistrement HEVC, micro séparé : aucune image perdue |
 | Agent tué pendant un enregistrement | enregistrement de 5,4 s récupéré au lancement suivant |
 | Enregistrement pendant la pause, fermeture de session | fichiers complets |
+
+Les deux modes côte à côte, le 24/12/2026, 2 min en 1080p 60 i/s à 22 Mb/s, image très animée,
+28 s de mesure :
+
+| Mesure | Disque | Mémoire vive |
+|---|---:|---:|
+| Processeur | 2,7 % d'un cœur | 2,7 % d'un cœur |
+| Mémoire privée | 159 Mo | 650 Mo, tampon plein, relevés dans League of Legends |
+| Écriture | 2,7 Mo/s | 0 |
+| Mémoire vidéo | 87 Mo | 87 Mo |
+| Encodeur NVENC | 13 % | 13 % |
 
 Limite : la charge GPU est synthétique. L'effet sur un jeu réel reste à mesurer.
