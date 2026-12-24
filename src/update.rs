@@ -1,5 +1,5 @@
 //! Mise à jour : demande à GitHub la dernière version, la télécharge, la vérifie et
-//! remplace les programmes. Rien n'est installé sans que l'utilisateur l'ait demandé.
+//! remplace le programme. Rien n'est installé sans que l'utilisateur l'ait demandé.
 use crate::win::{log, wide};
 use crate::{ipc, win};
 use serde::Deserialize;
@@ -18,8 +18,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PAGE: &str = "https://github.com/Manasjrr/rec/releases/latest";
 const API: &str = "https://api.github.com/repos/Manasjrr/rec/releases/latest";
 const FILES: &str = "https://github.com/Manasjrr/rec/releases/download/";
-const NAMES: [&str; 2] = ["rec.exe", "rec-ui.exe"];
-/// Bien plus que la taille des programmes : borne une réponse anormale.
+const NAMES: [&str; 1] = ["rec.exe"];
+/// La fenêtre, à part jusqu'à la version 0.2.2.
+const OLD_UI: &str = "rec-ui.exe";
+/// Bien plus que la taille du programme : borne une réponse anormale.
 const BIGGEST: u64 = 64 << 20;
 
 /// Développement seulement : `REC_MAJ` désigne un faux serveur sur ce PC.
@@ -171,7 +173,26 @@ fn folder() -> PathBuf {
     std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default()
 }
 
-/// Télécharge et vérifie les programmes à côté de ceux en place, sans y toucher.
+/// Le programme en place, une fois la mise à jour installée.
+pub fn program() -> PathBuf {
+    folder().join(NAMES[0])
+}
+
+/// Jusqu'à la 0.2.2, rec réclame aussi un `rec-ui.exe` pour se mettre à jour, puis le lance. Il
+/// reçoit une copie de ce programme, qui passe la main à `rec.exe` avant d'être effacée.
+pub fn hand_over() -> bool {
+    let named = std::env::current_exe().ok().and_then(|p| Some(p.file_name()?.eq_ignore_ascii_case(OLD_UI)));
+    if named != Some(true) || !program().exists() {
+        return false;
+    }
+    let mut c = std::process::Command::new(program());
+    if std::env::args().len() > 1 {
+        c.arg(crate::agent::UI).args(std::env::args_os().skip(1));
+    }
+    c.spawn().map_err(|e| log(format!("rec.exe ne se lance pas : {e}"))).is_ok()
+}
+
+/// Télécharge et vérifie le programme à côté de celui en place, sans y toucher.
 /// `progress` reçoit la part faite, en pour cent.
 pub fn download(r: &Release, mut progress: impl FnMut(u32)) -> Result<(), String> {
     let total: u64 = r.files.iter().map(|f| f.size).sum();
@@ -274,7 +295,7 @@ pub fn install() -> Result<(), String> {
     let r = swap(&folder()).map_err(refused);
     if running.is_some() {
         // Relancé même après un échec : c'est alors l'ancien, toujours en place.
-        let _ = std::process::Command::new(folder().join(NAMES[0])).arg("--agent").spawn();
+        let _ = std::process::Command::new(program()).arg("--agent").spawn();
         if paused {
             pause_again();
         }
@@ -307,7 +328,12 @@ pub fn clean() {
         let _ = std::fs::remove_file(at(n, ".nouveau"));
     }
     // L'ancien programme reste tant que le nouveau n'est pas en place.
-    let left = || NAMES.iter().filter(|n| at(n, "").exists()).map(|n| at(n, ".ancien")).filter(|p| p.exists() && std::fs::remove_file(p).is_err()).count();
+    if !program().exists() {
+        return;
+    }
+    // rec tient maintenant dans un seul fichier : la fenêtre à part s'en va aussi.
+    let old = [at(NAMES[0], ".ancien"), at(OLD_UI, ""), at(OLD_UI, ".ancien"), at(OLD_UI, ".nouveau")];
+    let left = || old.iter().filter(|p| p.exists() && std::fs::remove_file(p).is_err()).count();
     let until = Instant::now() + Duration::from_secs(20);
     while left() > 0 && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(500));
@@ -320,7 +346,7 @@ mod tests {
 
     fn json(tag: &str, url: &str, digest: &str) -> Vec<u8> {
         let f = |n| format!(r#"{{"name":"{n}","size":5,"digest":{digest},"browser_download_url":"{url}{tag}/{n}"}}"#);
-        format!(r#"{{"tag_name":"{tag}","body":"Du neuf","assets":[{},{}]}}"#, f("rec.exe"), f("rec-ui.exe")).into_bytes()
+        format!(r#"{{"tag_name":"{tag}","body":"Du neuf","assets":[{},{}]}}"#, f("autre.zip"), f("rec.exe")).into_bytes()
     }
 
     #[test]
@@ -328,7 +354,8 @@ mod tests {
         let hash = format!("\"sha256:{}\"", "A".repeat(64));
         let r = |tag, url, d: &str| parse(&json(tag, url, d), "0.9.2", FILES);
         let v = r("v0.10.0", FILES, &hash).unwrap().unwrap();
-        assert_eq!((v.version.as_str(), v.files[1].sha256.as_str()), ("0.10.0", "a".repeat(64).as_str()));
+        assert_eq!((v.version.as_str(), v.files.len(), v.files[0].name), ("0.10.0", 1, "rec.exe"));
+        assert_eq!(v.files[0].sha256, "a".repeat(64));
         assert_eq!(r("v0.9.2", FILES, &hash), Ok(None));
         assert_eq!(r("v0.9.1", FILES, &hash), Ok(None));
         assert!(r("v0.10.0", "https://ailleurs.example/", &hash).is_err());
@@ -359,23 +386,17 @@ mod tests {
         std::fs::create_dir_all(&d).unwrap();
         let put = |n: &str, s: &str| std::fs::write(d.join(n), s).unwrap();
         let read = |n: &str| std::fs::read_to_string(d.join(n)).unwrap_or_default();
-        for n in NAMES {
-            put(n, "vieux");
-        }
-        // Le second fichier manque : tout revient en place.
-        put("rec.exe.nouveau", "neuf");
+        put("rec.exe", "vieux");
+        // Le nouveau fichier manque : l'ancien revient en place.
         assert!(swap(&d).is_err());
-        assert_eq!((read("rec.exe"), read("rec-ui.exe")), ("vieux".into(), "vieux".into()));
-        for n in NAMES {
-            put(&format!("{n}.nouveau"), "neuf");
-        }
+        assert_eq!(read("rec.exe"), "vieux");
+        put("rec.exe.nouveau", "neuf");
         swap(&d).unwrap();
-        assert_eq!((read("rec.exe"), read("rec-ui.exe")), ("neuf".into(), "neuf".into()));
-        assert_eq!(read("rec.exe.ancien"), "vieux");
-        // Coupure entre deux renommages : le programme mis de côté revient, l'autre ne bouge pas.
+        assert_eq!((read("rec.exe"), read("rec.exe.ancien")), ("neuf".into(), "vieux".into()));
+        // Coupure entre deux renommages : le programme mis de côté revient.
         std::fs::remove_file(d.join("rec.exe")).unwrap();
         repair_in(&d);
-        assert_eq!((read("rec.exe"), read("rec-ui.exe")), ("vieux".into(), "neuf".into()));
+        assert_eq!(read("rec.exe"), "vieux");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

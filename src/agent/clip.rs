@@ -6,6 +6,7 @@ use crate::ring::{self, Meta, Ring};
 use crate::win;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 /// Paquets vidéo à garder : de l'image clé précédant `from` jusqu'à `to`.
@@ -179,7 +180,9 @@ pub fn save(sh: &Shared, end: i64, seconds: u32, place: &Place) -> Result<(PathB
     if win::free_space(&dir).is_some_and(|f| f < bytes + (200 << 20)) {
         return Err("espace disque insuffisant".into());
     }
-    let tmp = dir.join(format!("{}-{}.tmp", place.base(), win::now()));
+    // L'heure seule ne suffit pas : deux clips lancés ensemble prenaient parfois le même nom.
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    let tmp = dir.join(format!("{}-{}-{}.tmp", place.base(), win::now(), COUNT.fetch_add(1, Relaxed)));
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());

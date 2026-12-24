@@ -1,6 +1,6 @@
 //! Bibliothèque : le dernier clip en grand, les autres rangés par jour.
-use crate::look::*;
-use crate::*;
+use super::look::*;
+use super::*;
 
 const LEFT: f32 = 26.0;
 const GAP: f32 = 16.0;

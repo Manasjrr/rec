@@ -1,5 +1,4 @@
 //! Interface : bibliothèque de clips et réglages. Rien ne reste en mémoire une fois fermée.
-#![windows_subsystem = "windows"]
 mod clips;
 mod look;
 mod settings;
@@ -619,9 +618,9 @@ impl Ui {
             .clicked()
             {
                 if stopped {
-                    let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec.exe");
+                    let exe = std::env::current_exe().unwrap_or_default();
                     if std::process::Command::new(exe).arg("--agent").spawn().is_err() {
-                        self.say("rec.exe est introuvable à côté de rec-ui.exe");
+                        self.say("Windows refuse de lancer rec.exe");
                     }
                 } else {
                     ipc::send(ipc::TOGGLE_PAUSE);
@@ -924,12 +923,12 @@ impl eframe::App for Ui {
 /// Fermée pour laisser la place à la nouvelle version.
 static LEAVING: AtomicBool = AtomicBool::new(false);
 
-fn main() -> eframe::Result {
+pub fn run() -> eframe::Result {
     let arg = |x: &str| std::env::args().any(|a| a == x);
     let updated = arg(upgrade::DONE);
     let Some(only) = win::Only::new(arg("--settings"), updated) else { return Ok(()) };
     library::com_init();
-    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icones/fenetre.png")).unwrap_or_default();
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/icones/fenetre.png")).unwrap_or_default();
     let viewport = ViewportBuilder::default()
         .with_title("rec")
         .with_icon(icon)
@@ -954,8 +953,7 @@ fn main() -> eframe::Result {
     if LEAVING.load(Relaxed) {
         // Un antivirus peut retenir plusieurs secondes un programme tout neuf : autant que ce
         // soit sans fenêtre figée à l'écran.
-        let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec-ui.exe");
-        if let Err(e) = std::process::Command::new(exe).arg(upgrade::DONE).spawn() {
+        if let Err(e) = std::process::Command::new(rec::update::program()).args([agent::UI, upgrade::DONE]).spawn() {
             win::log(format!("nouvelle fenêtre : {e}"));
         }
     }

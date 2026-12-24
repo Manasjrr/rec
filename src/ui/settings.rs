@@ -1,6 +1,6 @@
 //! Réglages, une page par sujet.
-use crate::look::*;
-use crate::*;
+use super::look::*;
+use super::*;
 
 /// Numéro de la page Son.
 pub const SOUND: usize = 2;

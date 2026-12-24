@@ -15,7 +15,7 @@ pub const DESKTOP: &str = "Bureau";
 const NOT_GAMES: &[&str] = &[
     "explorer", "chrome", "msedge", "firefox", "brave", "opera", "opera_gx", "vivaldi", "vlc", "mpv",
     "mpc-hc64", "discord", "spotify", "applicationframehost", "code", "obs64", "powerpnt", "winword",
-    "excel", "photoshop", "acrobat", "rec-ui", "rec", "steam", "steamwebhelper", "epicgameslauncher",
+    "excel", "photoshop", "acrobat", "rec", "steam", "steamwebhelper", "epicgameslauncher",
     "riotclientux", "riotclientservices", "lockapp", "searchapp", "shellexperiencehost",
     "startmenuexperiencehost", "nvidia overlay", "nvidia app", "idea64", "filmora", "video.ui",
     "microsoft.photos", "teams", "ms-teams", "anydesk", "mstsc", "curseforge",

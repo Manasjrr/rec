@@ -485,13 +485,16 @@ impl App {
     }
 }
 
+/// Option qui ouvre la fenêtre au lieu de l'agent.
+pub const UI: &str = "--ui";
+
 pub fn open_ui(args: &[&str]) {
     crate::update::repair();
     // Un raccourci appuyé en jeu nous donne le droit de passer devant : la fenêtre en hérite.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let exe = std::env::current_exe().unwrap_or_default().with_file_name("rec-ui.exe");
-    if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
-        log(format!("interface introuvable ({}) : {e}", exe.display()));
+    let exe = std::env::current_exe().unwrap_or_default();
+    if let Err(e) = std::process::Command::new(&exe).arg(UI).args(args).spawn() {
+        log(format!("fenêtre impossible ({}) : {e}", exe.display()));
     }
 }
 

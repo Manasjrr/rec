@@ -1,6 +1,6 @@
 # Publie une version quand une étiquette `v1.2.3` est envoyée : teste, compile, puis met à
-# disposition rec.zip pour une première installation, et rec.exe et rec-ui.exe, que rec
-# va chercher lui-même pour se mettre à jour chez ceux qui l'ont déjà.
+# disposition rec.exe. Les versions 0.2.x réclament aussi rec-ui.exe pour se mettre à jour :
+# c'est une copie, que rec efface ensuite.
 name: Version
 on:
   push:
@@ -31,15 +31,13 @@ jobs:
       - run: rustup toolchain install $env:RUST --profile minimal
       - run: cargo +$env:RUST test --locked
       - run: cargo +$env:RUST build --release --locked
-      - name: Les programmes portent bien cette version
+      - name: Le programme porte bien cette version
         run: |
-          foreach ($n in "rec.exe", "rec-ui.exe") {
-            $v = (Get-Item "target/release/$n").VersionInfo.FileVersion
-            if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "$n : $v, étiquette : $env:GITHUB_REF_NAME" }
-          }
+          $v = (Get-Item target/release/rec.exe).VersionInfo.FileVersion
+          if ("v$v" -ne $env:GITHUB_REF_NAME) { throw "rec.exe : $v, étiquette : $env:GITHUB_REF_NAME" }
       - name: Publier
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          Compress-Archive -Path target/release/rec.exe, target/release/rec-ui.exe -DestinationPath rec.zip
-          gh release create $env:GITHUB_REF_NAME rec.zip target/release/rec.exe target/release/rec-ui.exe --title "rec $env:GITHUB_REF_NAME" --notes-file docs/NOUVEAUTES.md
+          Copy-Item target/release/rec.exe target/release/rec-ui.exe
+          gh release create $env:GITHUB_REF_NAME "target/release/rec.exe#rec.exe" "target/release/rec-ui.exe#Mise à jour automatique des versions 0.2 (ne pas télécharger)" --title "rec $env:GITHUB_REF_NAME" --notes-file docs/NOUVEAUTES.md

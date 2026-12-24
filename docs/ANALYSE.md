@@ -112,10 +112,14 @@ par seconde, et seulement si l'un d'eux sert de raccourci (0,16 % d'un cœur).
 
 ### Mise à jour
 
-La fenêtre, jamais l'agent, interroge GitHub par HTTPS. Les deux programmes ne sont acceptés
-que s'ils viennent du dépôt de rec, avec la taille et l'empreinte SHA-256 annoncées. Les
-anciens sont renommés, puis remis en place si une étape échoue. Les programmes n'étant pas
-signés, la confiance repose sur le compte GitHub qui publie.
+La fenêtre, jamais l'agent, interroge GitHub par HTTPS. Le programme n'est accepté que s'il
+vient du dépôt de rec, avec la taille et l'empreinte SHA-256 annoncées. L'ancien est renommé,
+puis remis en place si une étape échoue. rec n'étant pas signé, la confiance repose sur le
+compte GitHub qui publie.
+
+Jusqu'à la 0.2.2, la fenêtre était un second programme, `rec-ui.exe`, que ces versions
+réclament encore pour se mettre à jour. Chaque version publiée en garde donc une copie de
+`rec.exe` sous ce nom ; elle passe la main à `rec.exe`, puis est effacée.
 
 ## 5. Rangement des clips
 

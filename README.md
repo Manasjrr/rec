@@ -33,23 +33,31 @@ Windows ont aussi besoin du Media Feature Pack, gratuit chez Microsoft.
 
 ## Utilisation
 
-1. Télécharge [rec.zip](https://github.com/Manasjrr/rec/releases/latest/download/rec.zip).
-2. Clic droit dessus, « Extraire tout », dans un dossier que tu garderas, par exemple `C:\rec`.
-3. Lance `rec.exe`. Si Windows affiche un avertissement, clique sur « Informations
-   complémentaires », puis « Exécuter quand même » : les programmes ne sont pas signés.
+Ouvre le menu Démarrer, tape `powershell`, appuie sur Entrée, puis colle cette ligne :
 
-Le dossier contient deux programmes, à laisser ensemble : `rec.exe` enregistre en permanence et
-reste tout petit, `rec-ui.exe` est la fenêtre, ouverte seulement quand tu en as besoin.
-Donne-leur un dossier à eux plutôt que Téléchargements : un fichier piégé qui s'y trouverait
-pourrait être chargé à la place de ceux de Windows.
+```powershell
+irm https://raw.githubusercontent.com/Manasjrr/rec/main/installer.ps1 | iex
+```
 
-L'agent s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le
-menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossier.
+C'est tout : rec se télécharge, s'ajoute au menu Démarrer et s'ouvre. La ligne lance
+[installer.ps1](installer.ps1), une page de code que tu peux lire avant.
+
+**Sans commande :** télécharge
+[rec.exe](https://github.com/Manasjrr/rec/releases/latest/download/rec.exe), mets-le dans un
+dossier à lui, par exemple `C:\rec`, et lance-le. Windows affiche alors un avertissement, parce
+que rec n'est pas signé et encore peu téléchargé : clique sur « Informations complémentaires »,
+puis « Exécuter quand même ». Évite de le laisser dans Téléchargements : un fichier piégé qui
+s'y trouverait pourrait être chargé à la place de ceux de Windows.
+
+rec s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le menu. Les
+réglages (`config.json`) et le journal (`rec.log`) sont à côté de `rec.exe`, dans
+`%LOCALAPPDATA%\Programs\rec` avec la commande.
 
 | Commande | Effet |
 |---|---|
-| `rec.exe` | lance l'agent si besoin et ouvre l'interface |
+| `rec.exe` | lance l'agent si besoin et ouvre la fenêtre |
 | `rec.exe --agent` | agent seul |
+| `rec.exe --ui` | fenêtre seule |
 | `rec.exe --save` | sauvegarde un clip |
 | `rec.exe --short` | sauvegarde un clip court |
 | `rec.exe --film` | commence un enregistrement, ou l'arrête |
@@ -59,12 +67,12 @@ menu. Les réglages (`config.json`) et le journal (`rec.log`) sont dans ce dossi
 ## Mise à jour
 
 À l'ouverture de sa fenêtre, rec demande à GitHub s'il existe une version plus récente, et
-l'annonce en haut. Le bouton est dans Réglages › Application. rec vérifie les fichiers reçus,
-remplace les anciens et se relance ; les clips et les réglages ne bougent pas. La recherche
+l'annonce en haut. Le bouton est dans Réglages › Application. rec vérifie le fichier reçu,
+remplace l'ancien et se relance ; les clips et les réglages ne bougent pas. La recherche
 se coupe au même endroit.
 
-Avant la version 0.2.0, il faut le faire une fois à la main : quitte rec, extrais `rec.zip` dans
-son dossier en remplaçant les deux programmes, et garde `config.json`.
+Avant la version 0.2.0, il faut le faire une fois à la main : quitte rec, remplace `rec.exe` dans
+son dossier, et garde `config.json`. `rec-ui.exe` ne sert plus depuis la 0.3.0.
 
 ## Compilation
 
@@ -90,9 +98,11 @@ envoyer l'étiquette `v` suivie du numéro. GitHub teste, compile et publie
 | `src/agent/game.rs` | détection du jeu |
 | `src/agent/keys.rs` | raccourcis du clavier et de la souris |
 | `src/update.rs` | recherche, vérification et installation des mises à jour |
-| `src/bin/rec-ui/main.rs` | fenêtre, barre du haut, mémoire et sauvegarde |
-| `src/bin/rec-ui/clips.rs`, `settings.rs` | bibliothèque et réglages |
-| `src/bin/rec-ui/upgrade.rs` | mise à jour, vue de la fenêtre |
-| `src/bin/rec-ui/look.rs` | couleurs, polices et commandes dessinées |
+| `src/main.rs` | choix entre l'agent, la fenêtre et les commandes |
+| `src/ui/mod.rs` | fenêtre, barre du haut, mémoire et sauvegarde |
+| `src/ui/clips.rs`, `settings.rs` | bibliothèque et réglages |
+| `src/ui/upgrade.rs` | mise à jour, vue de la fenêtre |
+| `src/ui/look.rs` | couleurs, polices et commandes dessinées |
+| `installer.ps1` | première installation |
 
 Choix techniques et mesures : [docs/ANALYSE.md](docs/ANALYSE.md).

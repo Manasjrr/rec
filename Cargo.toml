@@ -1,6 +1,6 @@
 [package]
 name = "rec"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 description = "Enregistreur d'écran léger avec clips instantanés"
 publish = false
@@ -10,10 +10,6 @@ name = "rec"
 
 [[bin]]
 name = "rec"
-
-[[bin]]
-name = "rec-ui"
-path = "src/bin/rec-ui/main.rs"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

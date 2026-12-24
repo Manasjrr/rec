@@ -1,4 +1,4 @@
-//! Code partagé entre l'agent (`rec`) et l'interface (`rec-ui`).
+//! L'agent, et ce qu'il partage avec la fenêtre (`src/ui`).
 pub mod agent;
 pub mod config;
 pub mod ipc;

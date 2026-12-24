@@ -1,7 +1,7 @@
 //! Mise à jour vue de la fenêtre : la recherche, l'annonce et l'installation.
-use crate::look::*;
-use crate::settings::{head, note};
-use crate::*;
+use super::look::*;
+use super::settings::{head, note};
+use super::*;
 use rec::update::{self, Release};
 
 /// Option donnée à la nouvelle fenêtre, qui attend la fermeture de l'ancienne.

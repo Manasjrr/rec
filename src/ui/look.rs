@@ -34,9 +34,9 @@ pub fn install(ctx: &Context) {
     let mut f = FontDefinitions::default();
     let fallback = f.families[&FontFamily::Proportional].clone();
     for (family, name, bytes) in [
-        (FontFamily::Proportional, "texte", &include_bytes!("../../../assets/fonts/Barlow-Regular.ttf")[..]),
-        (FontFamily::Name("demi".into()), "demi", &include_bytes!("../../../assets/fonts/Barlow-Medium.ttf")[..]),
-        (FontFamily::Name("titre".into()), "titre", &include_bytes!("../../../assets/fonts/AveriaSerifLibre-Regular.ttf")[..]),
+        (FontFamily::Proportional, "texte", &include_bytes!("../../assets/fonts/Barlow-Regular.ttf")[..]),
+        (FontFamily::Name("demi".into()), "demi", &include_bytes!("../../assets/fonts/Barlow-Medium.ttf")[..]),
+        (FontFamily::Name("titre".into()), "titre", &include_bytes!("../../assets/fonts/AveriaSerifLibre-Regular.ttf")[..]),
     ] {
         f.font_data.insert(name.into(), FontData::from_static(bytes).into());
         let mut list = vec![name.to_string()];

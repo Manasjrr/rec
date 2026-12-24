@@ -1,16 +1,15 @@
-- Dans la fenêtre, la ligne du bas garde toujours la même courbe. Elle devenait plate quand les minutes étaient pleines.
+- rec tient dans un seul fichier, `rec.exe`. Il n'y a plus de `rec-ui.exe`.
+- Première installation en une ligne, sans l'avertissement de Windows.
+- Deux clips demandés au même instant ne peuvent plus se gêner : il arrivait que l'un des deux soit perdu.
 
-**Avec la 0.2.1, si tu viens de la 0.2.0 :**
+**Première installation :** ouvre le menu Démarrer, tape `powershell`, appuie sur Entrée, puis colle cette ligne :
 
-- Le son reste calé sur l'image, même après plusieurs heures.
-- Une coupure de courant, un disque débranché ou un antivirus trop curieux ne font plus perdre un clip ou un enregistrement.
-- Écrans agrandis à 125 % ou 150 %, pivotés ou très larges : l'image a la bonne taille et le bon sens.
-- Clip raté : rec le dit et explique pourquoi.
-- Fenêtre : un nouveau clip qui arrive pendant qu'un menu est ouvert ne peut plus changer le clip mis à la corbeille. Un disque lent ou absent ne la fige plus.
-- Mise à jour : fermer la fenêtre pendant l'installation ne laisse plus rec arrêté.
+```powershell
+irm https://raw.githubusercontent.com/Manasjrr/rec/main/installer.ps1 | iex
+```
 
-**Première installation :** télécharge `rec.zip` ci-dessous, fais un clic droit dessus puis « Extraire tout », choisis un dossier que tu garderas, par exemple `C:\rec`, et lance `rec.exe`. Les autres fichiers ne te servent pas : rec s'en sert pour se mettre à jour.
+Tu peux aussi télécharger `rec.exe` ci-dessous et le lancer depuis un dossier à lui. Windows affiche alors un avertissement : « Informations complémentaires », puis « Exécuter quand même ».
 
-**Déjà installé en 0.2.0 ou plus :** Réglages › Application › Mettre à jour.
+**Déjà installé en 0.2.0 ou plus :** Réglages › Application › Mettre à jour. L'ancien `rec-ui.exe` s'efface tout seul.
 
-**Version plus ancienne que 0.2.0 :** quitte rec (clic droit sur son icône près de l'horloge), puis extrais `rec.zip` dans son dossier en remplaçant les deux programmes. Garde `config.json` : ce sont tes réglages.
+**Version plus ancienne que 0.2.0 :** quitte rec (clic droit sur son icône près de l'horloge), puis remplace `rec.exe` dans son dossier. Garde `config.json` : ce sont tes réglages.
