@@ -1,6 +1,6 @@
 ![rec : appuie après l'action, pas avant. rec garde tes dernières minutes de jeu, Ctrl + F8 en fait un clip.](docs/images/bandeau.webp)
 
-**Windows 10 et 11 · gratuit, sans pub ni filigrane · en français**
+**Windows 10 et 11 · gratuit et open source, sans pub ni filigrane · en français**
 
 ## Installer
 
@@ -157,3 +157,8 @@ envoyer l'étiquette `v` suivie du numéro. GitHub teste, compile et publie
 Choix techniques et mesures : [docs/ANALYSE.md](docs/ANALYSE.md).
 
 </details>
+
+## Licence
+
+[MIT](LICENSE) : tu peux réutiliser ce code en gardant le nom de son auteur. Le code et les polices venus
+d'ailleurs gardent leur licence : [THIRD_PARTY.md](THIRD_PARTY.md).

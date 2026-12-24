@@ -3,6 +3,7 @@ name = "rec"
 version = "0.4.2"
 edition = "2021"
 description = "Enregistreur d'écran léger avec clips instantanés"
+license = "MIT"
 publish = false
 
 [lib]
