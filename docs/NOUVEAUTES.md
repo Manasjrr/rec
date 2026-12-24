@@ -5,4 +5,8 @@
 - Fenêtre : un nouveau clip qui arrive pendant qu'un menu est ouvert ne peut plus changer le clip mis à la corbeille. Un disque lent ou absent ne la fige plus.
 - Mise à jour : fermer la fenêtre pendant l'installation ne laisse plus rec arrêté.
 
-**Première installation, ou version plus ancienne que 0.2.0 :** télécharge `rec.exe` et `rec-ui.exe` ci-dessous, quitte rec (clic droit sur son icône près de l'horloge), mets les deux fichiers seuls dans un dossier à eux, par exemple `C:\rec`, puis lance `rec.exe`. Garde `config.json` si tu l'as déjà : ce sont tes réglages.
+**Première installation :** télécharge `rec.zip` ci-dessous, fais un clic droit dessus puis « Extraire tout », choisis un dossier que tu garderas, par exemple `C:\rec`, et lance `rec.exe`. Les autres fichiers ne te servent pas : rec s'en sert pour se mettre à jour.
+
+**Déjà installé en 0.2.0 ou plus :** Réglages › Application › Mettre à jour.
+
+**Version plus ancienne que 0.2.0 :** quitte rec (clic droit sur son icône près de l'horloge), puis extrais `rec.zip` dans son dossier en remplaçant les deux programmes. Garde `config.json` : ce sont tes réglages.

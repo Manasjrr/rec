@@ -1,0 +1,38 @@
+# Ajoute rec.zip à la version 0.2.1, publiée avant que ce fichier n'existe. Ne sert qu'une fois.
+name: Archive
+on:
+  push:
+    branches: [main]
+    paths: [.github/workflows/archive.yml]
+permissions:
+  contents: write
+defaults:
+  run:
+    shell: pwsh
+jobs:
+  archive:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Ajouter rec.zip
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            gh release download v0.2.1 --pattern "rec*.exe" --dir recu --clobber
+            if ($LASTEXITCODE -eq 0 -and (Test-Path recu/rec.exe) -and (Test-Path recu/rec-ui.exe)) { break }
+            Start-Sleep 30
+          }
+          foreach ($n in "rec.exe", "rec-ui.exe") {
+            $v = (Get-Item "recu/$n").VersionInfo.FileVersion
+            if ($v -ne "0.2.1") { throw "$n : $v" }
+          }
+          Compress-Archive -Path recu/rec.exe, recu/rec-ui.exe -DestinationPath rec.zip
+          gh release upload v0.2.1 rec.zip
+          if ($LASTEXITCODE -ne 0) { throw "envoi refusé" }
+          gh release edit v0.2.1 --notes-file docs/NOUVEAUTES.md
+          if ($LASTEXITCODE -ne 0) { throw "notes refusées" }

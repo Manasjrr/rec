@@ -1,5 +1,6 @@
-# Publie une version quand une étiquette `v1.2.3` est envoyée : teste, compile, puis met
-# rec.exe et rec-ui.exe à disposition. rec les propose alors à ceux qui l'ont déjà.
+# Publie une version quand une étiquette `v1.2.3` est envoyée : teste, compile, puis met à
+# disposition rec.zip pour une première installation, et rec.exe et rec-ui.exe, que rec
+# va chercher lui-même pour se mettre à jour chez ceux qui l'ont déjà.
 name: Version
 on:
   push:
@@ -39,4 +40,6 @@ jobs:
       - name: Publier
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME target/release/rec.exe target/release/rec-ui.exe --title "rec $env:GITHUB_REF_NAME" --notes-file docs/NOUVEAUTES.md
+        run: |
+          Compress-Archive -Path target/release/rec.exe, target/release/rec-ui.exe -DestinationPath rec.zip
+          gh release create $env:GITHUB_REF_NAME rec.zip target/release/rec.exe target/release/rec-ui.exe --title "rec $env:GITHUB_REF_NAME" --notes-file docs/NOUVEAUTES.md
