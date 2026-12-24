@@ -538,6 +538,8 @@ impl Ui {
         let place = if self.saved.buffer == Buffer::Disk { "gardées" } else { "en mémoire" };
         let (t, col) = match &self.message {
             Some((m, _)) => (m.clone(), GOLD),
+            // Fenêtre étroite : l'essentiel, sans couper la phrase.
+            None if live && track.width() < 265.0 => (format!("{} {place}", duration_long(held)), SOFT),
             None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
             None if live => (format!("{} {place} sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
             None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),

@@ -261,6 +261,21 @@ pub fn choice(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// Choix expliqué : un nom, puis ce qu'il implique.
+pub fn card(ui: &mut egui::Ui, name: &str, lines: &str, width: f32, on: bool) -> bool {
+    let g = ui.painter().layout(lines.into(), text(14.5), if on { BONE } else { SOFT }, width - 32.0);
+    let (r, resp) = ui.allocate_exact_size(vec2(width, g.size().y + 52.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::RadioButton, true, on, name));
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
+    let p = ui.painter();
+    p.rect_filled(r, 6.0, if on { alpha(GOLD, 0.10) } else { veil(8 + (12.0 * h) as u8) });
+    p.rect_stroke(r, 6.0, Stroke::new(1.0, if on { alpha(GOLD, 0.85) } else { veil(26 + (40.0 * h) as u8) }), StrokeKind::Inside);
+    p.text(r.min + vec2(16.0, 12.0), Align2::LEFT_TOP, name, medium(16.5), if on { GOLD } else { BONE });
+    p.galley(r.min + vec2(16.0, 38.0), g, BONE);
+    focus(p, &resp, r, 6.0);
+    resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
+}
+
 /// Point d'interrogation qui ouvre une bulle d'aide, au survol ou au clavier.
 pub fn help(ui: &mut egui::Ui, name: &str, bubble: impl FnOnce(&mut egui::Ui)) {
     let (r, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
