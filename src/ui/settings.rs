@@ -59,10 +59,10 @@ fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
     let of = |part, all| format!("{}, soit {}", percent(part, all), size_text(part));
     let wear = percent(d.video_bytes(3600) * HOURS_A_YEAR, SSD_LIFE);
     let rows = [
-        ("Prend sur ta mémoire vive", of(size + AGENT, ram), of(AGENT, ram)),
-        (&*format!("Prend sur ton disque {}", drive(&d.clips_dir)), "0 %".into(), of_disk(size, disk)),
-        ("Use ton SSD, par an", "0 %".into(), format!("{wear} au plus")),
-        ("Garde au maximum", duration_long(Buffer::Memory.longest()), duration_long(Buffer::Disk.longest())),
+        ("Prend sur ta mémoire vive", of(AGENT, ram), of(size + AGENT, ram)),
+        (&*format!("Prend sur ton disque {}", drive(&d.clips_dir)), of_disk(size, disk), "0 %".into()),
+        ("Use ton SSD, par an", format!("{wear} au plus"), "0 %".into()),
+        ("Garde au maximum", duration_long(Buffer::Disk.longest()), duration_long(Buffer::Memory.longest())),
     ]
     .map(|(a, b, c)| (a.to_string(), b, c));
     let line = |ui: &mut egui::Ui, s: &str, size: f32, col: Color32| ui.label(RichText::new(s).font(text(size)).color(col));
@@ -72,7 +72,7 @@ fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
     ui.add_space(10.0);
     Grid::new("comparaison").num_columns(3).spacing(vec2(26.0, 9.0)).show(ui, |ui| {
         ui.label("");
-        for (b, n) in [(Buffer::Memory, "Mémoire vive"), (Buffer::Disk, "Disque")] {
+        for (b, n) in [(Buffer::Disk, "Disque"), (Buffer::Memory, "Mémoire vive")] {
             ui.label(RichText::new(n).font(medium(16.0)).color(if d.buffer == b { GOLD } else { BONE }));
         }
         ui.end_row();
@@ -84,6 +84,7 @@ fn compare(ui: &mut egui::Ui, d: &Config, disk: u64) {
         }
     });
     ui.add_space(8.0);
+    line(ui, "ShadowPlay écrit toujours sur le disque. rec te laisse choisir, comme Medal.", 15.5, BONE);
     line(ui, "Dans le doute, garde Disque : c'est le plus léger pour ton PC.", 15.5, GOLD);
     line(ui, "Usure estimée pour un SSD de 1 To garanti 600 To, avec le PC allumé 4 h par jour.", 13.5, SOFT);
 }
@@ -149,16 +150,23 @@ impl Ui {
         let (size, ram) = (d.video_ring_bytes() as u64, win::total_memory());
         head_help(ui, "Où garder ces minutes", |ui| compare(ui, d, disk));
         let on = drive(&d.clips_dir);
+        note(ui, format!("rec garde sans arrêt les {}. Choisis où elles attendent :", last_words(d.duration_s)), SOFT);
         let cards = [
-            (
-                Buffer::Memory,
-                "Mémoire vive",
-                format!("Pour les clips courts, 20 min maxi\nPrend {} de ta mémoire vive\nN'use pas ton disque", up_to(size + AGENT, ram)),
-            ),
             (
                 Buffer::Disk,
                 "Disque",
-                format!("Pour les clips longs, 1 h maxi\nPrend {} de ta mémoire vive\nÉcrit sans arrêt sur ton disque {on}", up_to(AGENT, ram)),
+                format!(
+                    "Comme ShadowPlay, et Medal au choix\n+ Léger : {} de ta mémoire vive\n+ Garde jusqu'à 1 h\n– Écrit sans arrêt sur ton disque {on}",
+                    up_to(AGENT, ram)
+                ),
+            ),
+            (
+                Buffer::Memory,
+                "Mémoire vive",
+                format!(
+                    "Absent de ShadowPlay, au choix sur Medal\n+ N'écrit que tes clips sur ton disque\n– Prend {} de ta mémoire vive\n– Garde 20 min au plus",
+                    up_to(size + AGENT, ram)
+                ),
             ),
         ];
         ui.horizontal_top(|ui| {
