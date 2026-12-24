@@ -39,7 +39,7 @@ la place de ceux de Windows.
 
 | | rec | ShadowPlay | Medal |
 |---|---|---|---|
-| Mémoire vive | **159 Mo**, 650 si tes minutes attendent en mémoire vive | 325 Mo | [100 à 400 Mo annoncés](https://medal.tv/features), [3 Go libres demandés](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) en qualité maximale, réglé sur Mémoire |
+| Mémoire vive | **50 Mo** (160 réservés, ou 650 si tes minutes attendent en mémoire vive) | 325 Mo réservés | [100 à 400 Mo annoncés](https://medal.tv/features), [3 Go libres demandés](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) en qualité maximale, réglé sur Mémoire |
 | Taille | **6,6 Mo** | 611 Mo | 131 Mo, rien que l'installateur |
 | Clip le plus long | **1 h** | [20 min](https://www.digitaltrends.com/computing/use-nvidia-shadowplay-for-recording-gameplay/) | [10 min](https://medal.tv/features) |
 | Où attendent tes minutes | disque ou mémoire vive | [disque](https://nlog.us/articles/is-nvidia-instant-replay-wearing-out-your-ssd) | [disque ou mémoire vive](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) |
@@ -50,8 +50,11 @@ la place de ceux de Windows.
 
 Relevé en décembre 2026, en 1080p à 60 images par seconde, avec des clips de 2 min.
 
-- **rec et ShadowPlay** ont été relevés sur le même PC (i7-9700K, RTX 4070 Ti). Les chiffres de
-  ShadowPlay comptent toute l'application NVIDIA, dont il fait partie.
+- **rec et ShadowPlay** ont été relevés sur le même PC (i7-9700K, RTX 4070 Ti). La taille de
+  ShadowPlay compte toute l'application NVIDIA, dont il fait partie.
+- **Mémoire vive** : 50 Mo, c'est ce qu'affiche le Gestionnaire des tâches, fenêtre de rec fermée. La
+  mémoire réservée compte tout ce que le programme a demandé à Windows : c'est elle qu'il faut comparer
+  entre rec (160 Mo) et ShadowPlay (325 Mo, l'overlay NVIDIA).
 - **Medal** n'a pas été mesuré : ce sont les chiffres de son site et de son installateur.
 - **Images perdues** : les méthodes diffèrent. Pour rec, un faux jeu qui pousse la carte graphique à
   fond ; pour les deux autres, un site qui ne précise pas la sienne.
@@ -69,8 +72,9 @@ Toutes les mesures de rec : [docs/ANALYSE.md](docs/ANALYSE.md).
 - **Des raccourcis au choix**, au clavier ou à la souris, même en jeu
 - **Des clips rangés tout seuls**, par jeu puis par date
 - **La qualité que tu veux** : définition, images par seconde, débit, H.264, HEVC ou AV1
-- **Un PC tranquille** : environ 0,3 % du processeur. Je voulais des clips comme avec GeForce ou
-  Medal avec le moins de ressources possible, d'où Rust et une image qui ne quitte pas la carte graphique
+- **Un PC tranquille** : environ 50 Mo de mémoire vive et 0,3 % du processeur. Je voulais des clips
+  comme avec GeForce ou Medal avec le moins de ressources possible, d'où Rust et une image qui ne
+  quitte pas la carte graphique
 
 ![Les réglages de rec : durée des clips, disque ou mémoire vive](docs/images/reglages.webp)
 

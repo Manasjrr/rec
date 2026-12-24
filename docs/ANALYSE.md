@@ -209,7 +209,8 @@ Les deux modes côte à côte, le 24/12/2026, 2 min en 1080p 60 i/s à 22 Mb/s, 
 | Mesure | Disque | Mémoire vive |
 |---|---:|---:|
 | Processeur | 2,7 % d'un cœur | 2,7 % d'un cœur |
-| Mémoire privée | 159 Mo | 650 Mo, tampon plein, relevés dans League of Legends |
+| Mémoire privée (réservée) | 159 Mo | 650 Mo, tampon plein, relevés dans League of Legends |
+| Gestionnaire des tâches, sur le bureau à 35 Mb/s, fenêtre fermée | 45 Mo | non relevé |
 | Écriture | 2,7 Mo/s | 0 |
 | Mémoire vidéo | 87 Mo | 87 Mo |
 | Encodeur NVENC | 13 % | 13 % |
