@@ -359,7 +359,7 @@ impl Ui {
         let t = match d.codec {
             Codec::H264 => "Se lit partout : Windows, Discord, téléphone, logiciels de montage.",
             Codec::Hevc => "Plus beau à poids égal, mais Windows peut demander une extension pour le lire.",
-            Codec::Av1 => "Le plus beau à poids égal. Il faut une RTX 40 ou plus, et un lecteur récent.",
+            Codec::Av1 => "Le plus beau à poids égal. Il faut une carte récente (RTX 40, RX 7000, Intel Arc) et un lecteur récent.",
         };
         note(ui, t, SOFT);
 

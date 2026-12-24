@@ -14,7 +14,11 @@
         Write-Host 'rec est déjà ouvert. Pour le mettre à jour : Réglages, Application, Mettre à jour.'
         return
     }
-    $version = Invoke-RestMethod $api -UseBasicParsing
+    try {
+        $version = Invoke-RestMethod $api -UseBasicParsing
+    } catch {
+        throw 'GitHub ne répond pas ou a reçu trop de demandes depuis ta connexion. Réessaie dans une heure.'
+    }
     $fichier = $version.assets | Where-Object { $_.name -eq 'rec.exe' }
     if (-not $fichier -or $fichier.digest -notmatch '^sha256:[0-9a-f]{64}$') { throw 'Version incomplète sur GitHub, réessaie dans quelques minutes.' }
 

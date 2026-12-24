@@ -1,7 +1,8 @@
 //! Capture de l'écran et encodage. L'image ne quitte jamais la carte graphique.
-use super::Shared;
+use super::audio::Media;
+use super::{mf, Shared, VideoInfo};
 use crate::config::{Codec, Config};
-use crate::nvenc::{bitstream, Encoder, Params, SURFACES};
+use crate::nvenc::{self, bitstream, Params};
 use crate::win::{self, now};
 use std::sync::atomic::Ordering::Relaxed;
 use windows::core::{w, Interface, Result as WResult};
@@ -610,7 +611,82 @@ impl Grabber {
     }
 }
 
-/// Définition de sortie : jamais agrandie, toujours paire. En H.264, les cartes NVIDIA
+/// L'encodeur de la carte qui affiche l'écran : l'image n'en change jamais.
+enum Encoder {
+    Nvidia(nvenc::Encoder),
+    /// AMD, Intel et les autres. Media Foundation se ferme après l'encodeur.
+    Windows(mf::Encoder, #[allow(dead_code)] Media),
+}
+
+impl Encoder {
+    fn new(dev: &ID3D11Device, adapter: &IDXGIAdapter1, p: &Params) -> Result<Self, Error> {
+        const NVIDIA: u32 = 0x10DE;
+        let nvidia = unsafe { adapter.GetDesc1()? }.VendorId == NVIDIA;
+        // Développement seulement : le pilote NVIDIA offre aussi un encodeur à Media Foundation.
+        #[cfg(debug_assertions)]
+        let nvidia = nvidia && std::env::var_os("REC_MF").is_none();
+        if nvidia {
+            return Ok(Self::Nvidia(nvenc::Encoder::new(dev, p)?));
+        }
+        let media = Media::new()?;
+        Ok(Self::Windows(mf::Encoder::new(dev, p)?, media))
+    }
+
+    /// Crée les surfaces à encoder ; leur numéro est leur rang.
+    fn surfaces(&mut self, dev: &ID3D11Device, (w, h): (u32, u32)) -> Result<Vec<ID3D11Texture2D>, Error> {
+        let target = D3D11_BIND_RENDER_TARGET;
+        let make = |bind| texture(dev, w, h, DXGI_FORMAT_NV12, bind, None);
+        let mut all = Vec::new();
+        match self {
+            Self::Nvidia(e) => {
+                for _ in 0..nvenc::SURFACES {
+                    let t = make(target)?;
+                    e.register(&t)?;
+                    all.push(t);
+                }
+            }
+            Self::Windows(e, _) => {
+                for _ in 0..mf::SURFACES {
+                    // Certains pilotes exigent la seconde mention, d'autres la refusent.
+                    let t = make(target | D3D11_BIND_VIDEO_ENCODER).or_else(|_| make(target))?;
+                    e.register(&t);
+                    all.push(t);
+                }
+            }
+        }
+        Ok(all)
+    }
+
+    fn free_surface(&self) -> Option<usize> {
+        match self {
+            Self::Nvidia(e) => e.free_surface(),
+            Self::Windows(e, _) => e.free_surface(),
+        }
+    }
+
+    /// Encode une surface et range dans la mémoire les images terminées.
+    fn encode(&mut self, surface: usize, frame: i64, codec: Codec, out: (u32, u32), sh: &Shared) -> Result<(), Error> {
+        let push = |f, key, slices, data: &[u8]| {
+            bitstream::packet(codec, data, slices, |parts| sh.video.lock().unwrap().push(f, key, parts))
+        };
+        match self {
+            Self::Nvidia(e) => {
+                e.submit(surface, frame)?;
+                e.drain(push)?;
+            }
+            Self::Windows(e, _) => {
+                e.encode(surface, frame, |config, f, key, data| {
+                    sh.video_info.get_or_init(|| VideoInfo { width: out.0, height: out.1, codec: config.clone() });
+                    // Le nombre de tranches n'est pas annoncé : on les cherche toutes.
+                    push(f, key, u32::MAX, data)
+                })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Définition de sortie : jamais agrandie, toujours paire. En H.264, les cartes graphiques
 /// s'arrêtent à 4096 pixels : un écran plus large est réduit, au lieu de ne rien enregistrer.
 pub fn output_size(w: u32, h: u32, wanted: u32, codec: Codec) -> (u32, u32) {
     let out = scaled(w, h, wanted);
@@ -643,15 +719,13 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
     let out = output_size(w, h, cfg.height, cfg.codec);
     let mut enc = Encoder::new(
         &gpu.dev,
+        &mon.adapter,
         &Params { width: out.0, height: out.1, fps: cfg.fps, codec: cfg.codec, bitrate_mbps: cfg.bitrate_mbps },
     )?;
-    let mut nv12 = Vec::new();
-    for _ in 0..SURFACES {
-        let t = texture(&gpu.dev, out.0, out.1, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, None)?;
-        enc.register(&t)?;
-        nv12.push(t);
+    let nv12 = enc.surfaces(&gpu.dev, out)?;
+    if let Encoder::Nvidia(e) = &enc {
+        let _ = sh.video_info.set(VideoInfo { width: out.0, height: out.1, codec: e.codec_config()? });
     }
-    let _ = sh.video_info.set(super::VideoInfo { width: out.0, height: out.1, codec: enc.codec_config()? });
     let painter = CursorPainter::new(&gpu.dev)?;
     let mut grabber = Grabber {
         output: mon.output.clone(),
@@ -698,12 +772,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
             }
         }
         if let Some(c) = current {
-            enc.submit(c, frame)?;
-            enc.drain(|f, key, slices, data| {
-                bitstream::packet(cfg.codec, data, slices, |parts| {
-                    sh.video.lock().unwrap().push(f, key, parts)
-                })
-            })?;
+            enc.encode(c, frame, cfg.codec, out, sh)?;
             if let Some(e) = sh.video.lock().unwrap().error() {
                 return Err(format!("le disque du tampon ne répond plus ({e})").into());
             }

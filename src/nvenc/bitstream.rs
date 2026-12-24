@@ -1,4 +1,4 @@
-//! Conversion des flux NVENC vers la forme attendue par le MP4.
+//! Conversion des flux des encodeurs vers la forme attendue par le MP4.
 use crate::config::Codec;
 
 /// Position et longueur du prochain code de départ (`00 00 01` ou `00 00 00 01`).
@@ -138,14 +138,18 @@ impl Bits<'_> {
 
 pub fn av1c(raw: &[u8]) -> Option<Vec<u8>> {
     let mut d = raw.strip_prefix(&[0x12, 0x00]).unwrap_or(raw);
-    let obu = d;
+    let mut obu = d;
     let head = *d.first()?;
     if head >> 3 & 15 != 1 {
         return None;
     }
     d = &d[1 + (head >> 2 & 1) as usize..];
     if head & 2 != 0 {
-        d = &d[d.iter().position(|b| b & 0x80 == 0)? + 1..];
+        // La première image suit parfois l'en-tête : on s'arrête à sa longueur.
+        let n = d.iter().position(|b| b & 0x80 == 0)? + 1;
+        let len = d[..n].iter().rev().fold(0usize, |v, b| v << 7 | (b & 0x7F) as usize);
+        d = d.get(n..n.checked_add(len)?)?;
+        obu = &obu[..d.as_ptr() as usize - obu.as_ptr() as usize + len];
     }
     let mut b = Bits(d, 0);
     let profile = b.get(3)?;
@@ -164,7 +168,7 @@ pub fn av1c(raw: &[u8]) -> Option<Vec<u8>> {
                 b.get(zeros)?;
             }
             if b.get(1)? == 1 {
-                return None; // modèle de décodeur : jamais émis par NVENC
+                b.get(47)?; // modèle de décodeur
             }
         }
         b.get(1)?;
@@ -200,6 +204,17 @@ mod tests {
     fn plusieurs_tranches() {
         let d = [0, 0, 0, 1, 0x65, 7, 0, 0, 1, 0x65, 8];
         assert_eq!(collect(&d, 2), [0, 0, 0, 2, 0x65, 7, 0, 0, 0, 2, 0x65, 8]);
+    }
+
+    /// Un en-tête relevé dans un vrai flux, seul ou suivi de la première image.
+    #[test]
+    fn av1c_sans_la_premiere_image() {
+        let head = [0x0A, 0x0F, 0, 0, 0, 0x6E, 0xAB, 0xBF, 0xC3, 0x7E, 0, 0x10, 0xCC, 0x80, 0x80, 0x80, 0x82];
+        let wanted = [&[0x81, 0x0D, 0x8C, 0][..], &head].concat();
+        assert_eq!(av1c(&head).unwrap()[4..], head);
+        let c = av1c(&[&[0x12, 0][..], &head, &[0x32, 3, 1, 2, 3]].concat()).unwrap();
+        assert_eq!((c[0], c[1], &c[3..]), (0x81, 0x0D, &wanted[3..]));
+        assert!(av1c(&head[..9]).is_none(), "en-tête coupé");
     }
 
     #[test]

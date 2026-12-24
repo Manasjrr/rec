@@ -4,6 +4,7 @@ mod clip;
 mod film;
 mod game;
 pub mod keys;
+mod mf;
 pub mod tray;
 mod video;
 

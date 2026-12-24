@@ -26,8 +26,13 @@ cœur du processeur, mesuré hors jeu ([mesures](docs/ANALYSE.md)).
 - Lancement au démarrage de Windows
 - Clips rangés par jeu puis par date, avec miniatures
 
-Il faut Windows 10 ou 11 et une carte NVIDIA (AV1 : RTX 40 ou plus récente). Les éditions N de
-Windows ont aussi besoin du Media Feature Pack, gratuit chez Microsoft.
+Il faut Windows 10 ou 11 et une carte graphique NVIDIA, AMD ou Intel, avec un pilote à jour.
+L'AV1 demande une carte récente (RTX 40, RX 7000, Intel Arc). Les éditions N de Windows ont
+aussi besoin du Media Feature Pack, gratuit chez Microsoft.
+
+**AMD et Intel, c'est nouveau** : pas encore essayé sur une vraie carte de ces marques. Si rec
+n'enregistre pas chez toi, ouvre un [ticket](https://github.com/Manasjrr/rec/issues) avec le
+nom de ta carte et le contenu de `rec.log` (efface ton nom s'il apparaît dans un dossier).
 
 ![Les réglages de rec : durée des clips, mémoire vive ou disque](docs/images/reglages.webp)
 
@@ -91,6 +96,7 @@ envoyer l'étiquette `v` suivie du numéro. GitHub teste, compile et publie
 |---|---|
 | `src/agent/video.rs` | capture de l'écran, curseur, conversion sur le GPU |
 | `src/nvenc/` | encodeur NVIDIA |
+| `src/agent/mf.rs` | encodeur AMD et Intel, par Windows |
 | `src/agent/audio.rs` | son du PC et micro |
 | `src/ring.rs`, `src/store.rs` | tampon circulaire, en mémoire ou sur disque |
 | `src/agent/clip.rs`, `src/mp4.rs` | sauvegarde sans réencodage |

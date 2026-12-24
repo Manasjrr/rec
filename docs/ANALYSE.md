@@ -50,7 +50,7 @@ programme censé tourner toute la journée profite des garanties sur la mémoire
 |---|---|---|
 | Capture | DXGI Desktop Duplication | Windows Graphics Capture impose une bordure jaune sur Windows 10 22H2 |
 | Compatibilité anti-triche | aucune injection dans les jeux | seul l'écran composé par Windows est lu |
-| Encodage | NVENC en direct (H.264, HEVC, AV1) | circuit dédié, processeur au repos |
+| Encodage | NVENC en direct, Media Foundation pour AMD et Intel (H.264, HEVC, AV1) | circuit dédié, processeur au repos |
 | Son | WASAPI : son du PC ; micro en option, mélangé ou sur sa piste | natif, resynchronisé sur l'horloge de l'image |
 | Tampon | paquets déjà compressés, en mémoire vive | aucune écriture disque tant qu'aucun clip n'est demandé |
 | Sauvegarde | copie des paquets dans un MP4 | pas de réencodage, donc pas de perte |
@@ -98,9 +98,27 @@ L'horloge d'une carte son n'avance pas exactement comme celle du PC. L'écart, m
 continu, est rattrapé un échantillon à la fois, là où le son est le plus plat : ni coupure ni
 décalage, même après des heures.
 
+### Cartes AMD et Intel
+
+L'encodeur est celui de la carte qui affiche l'écran, pour que l'image n'en change jamais : sur
+un portable, c'est souvent la puce du processeur, même avec une carte NVIDIA à côté. NVIDIA
+passe par NVENC, les autres par l'encodeur que leur pilote confie à Media Foundation, avec les
+mêmes réglages.
+
+Aucune carte AMD ou Intel n'était disponible pour l'essayer. Le pilote NVIDIA offre lui aussi un
+encodeur à Media Foundation : c'est avec lui que ce chemin a été mesuré, sur une RTX 4070 Ti, à
+côté de NVENC (1080p 60 i/s, 22 Mb/s). Processeur : bureau presque immobile. Débit et
+ressemblance : image animée, comparée à un enregistrement à 100 Mb/s fait au même moment.
+
+| | NVENC | Media Foundation |
+|---|---|---|
+| Processeur | 2,0 % d'un cœur | 2,4 % d'un cœur |
+| Débit obtenu, H.264 | 22,4 Mb/s | 22,4 Mb/s |
+| Ressemblance (SSIM), H.264 | 0,983 | 0,974 |
+
 ### Écrans particuliers
 
-Un écran pivoté est redressé par la carte graphique. En H.264, les cartes NVIDIA s'arrêtent à
+Un écran pivoté est redressé par la carte graphique. En H.264, les cartes graphiques s'arrêtent à
 4096 pixels : un écran plus large est réduit à cette taille, HEVC le garde entier.
 
 ### Raccourcis

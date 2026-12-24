@@ -335,10 +335,10 @@ pub fn track_layout(cfg: &Config) -> Vec<Vec<bool>> {
 }
 
 /// Media Foundation et COM, rendus à la fin du fil ou après une erreur.
-struct Media;
+pub(super) struct Media;
 
 impl Media {
-    fn new() -> WResult<Self> {
+    pub(super) fn new() -> WResult<Self> {
         unsafe {
             CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
             let me = Self;
