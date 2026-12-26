@@ -12,7 +12,7 @@ use crate::config::{home, Action, Buffer, Config};
 use crate::ipc::{self, Status};
 use crate::mp4::VideoCodec;
 use crate::ring::Ring;
-use crate::store::Store;
+use crate::store::{self, Store};
 use crate::win::{self, log, now};
 use std::cell::RefCell;
 use std::path::Path;
@@ -23,6 +23,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -52,11 +53,14 @@ struct Engine {
     sh: Arc<Shared>,
     video: JoinHandle<Result<(), video::Error>>,
     audio: JoinHandle<()>,
+    /// Les minutes devraient être sur le disque, qui n'était pas prêt.
+    fallback: bool,
 }
 
 impl Engine {
     fn start(cfg: &Config) -> Result<Self, String> {
         let store = shelf(cfg)?;
+        let fallback = store.is_none() && cfg.buffer == Buffer::Disk;
         let audio_bytes = AUDIO_BITRATE as usize / 8 * (cfg.duration_s + 6 + SLOW_DISK) as usize * 5 / 4;
         let sh = Arc::new(Shared {
             t0: now(),
@@ -95,7 +99,7 @@ impl Engine {
                 }
             })
             .expect("fil audio");
-        Ok(Self { sh, video, audio })
+        Ok(Self { sh, video, audio, fallback })
     }
 
     /// Arrête la capture et rend l'erreur éventuelle.
@@ -119,16 +123,11 @@ fn shelf(cfg: &Config) -> Result<Option<Store>, String> {
     if cfg.buffer == Buffer::Memory {
         return Ok(None);
     }
-    let size = cfg.video_ring_bytes() as u64;
-    let e = if win::free_space(&cfg.clips_dir).is_some_and(|f| f < size + (2 << 30)) {
-        "pas assez de place sur le disque des clips. Réduis la durée ou garde-la en mémoire vive.".to_string()
-    } else {
-        match Store::open(&cfg.clips_dir) {
-            Ok(s) => return Ok(Some(s)),
-            Err(e) => format!("tampon sur disque impossible : {e}"),
-        }
+    let e = match disk(cfg) {
+        Ok(s) => return Ok(Some(s)),
+        Err(e) => e,
     };
-    if cfg.duration_s > Buffer::Memory.longest() || size > win::total_memory() / 4 {
+    if cfg.duration_s > Buffer::Memory.longest() || cfg.video_ring_bytes() as u64 > win::total_memory() / 4 {
         return Err(e);
     }
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -136,6 +135,18 @@ fn shelf(cfg: &Config) -> Result<Option<Store>, String> {
         log(format!("minutes gardées en mémoire vive en attendant : {e}"));
     }
     Ok(None)
+}
+
+fn disk(cfg: &Config) -> Result<Store, String> {
+    let short = || win::free_space(&cfg.clips_dir).is_some_and(|f| f < cfg.video_ring_bytes() as u64 + (2 << 30));
+    if short() {
+        // La place peut être prise par le tampon d'avant une coupure de courant.
+        store::sweep(&cfg.clips_dir);
+        if short() {
+            return Err("pas assez de place sur le disque des clips. Réduis la durée ou garde-la en mémoire vive.".into());
+        }
+    }
+    Store::open(&cfg.clips_dir).map_err(|e| format!("tampon sur disque impossible : {e}"))
 }
 
 /// Secondes de vidéo gardées en plus pendant une sauvegarde, le temps qu'un disque se réveille.
@@ -171,6 +182,9 @@ struct App {
     failures: u32,
     retry_at: i64,
     history: game::History,
+    /// Essai du disque en cours, quand le tampon a dû rester en mémoire vive.
+    probe: Option<JoinHandle<bool>>,
+    probe_at: i64,
     taskbar_created: u32,
 }
 
@@ -309,11 +323,33 @@ impl App {
         } else if self.engine.as_ref().is_some_and(|e| e.buffered_s() >= 10) {
             self.failures = 0;
         }
+        self.back_to_disk();
         if now() >= self.retry_at {
             self.start();
         }
         if self.film_again && self.film.is_none() && self.engine.as_ref().is_some_and(|e| e.sh.recording.load(Relaxed)) {
             self.begin_film();
+        }
+    }
+
+    /// Tampon resté en mémoire vive faute de disque : il y retourne dès que le disque répond.
+    /// Les minutes gardées sont perdues, donc jamais quand elles montrent un jeu.
+    fn back_to_disk(&mut self) {
+        if !self.engine.as_ref().is_some_and(|e| e.fallback) {
+            return;
+        }
+        if let Some(p) = self.probe.take_if(|p| p.is_finished()) {
+            let busy = self.film.is_some() || self.film_again || self.saves.iter().any(|s| !s.is_finished());
+            if p.join().unwrap_or(false) && !busy && self.history.dominant(self.cfg.duration_s) == game::DESKTOP {
+                log("le disque répond : minutes gardées sur le disque");
+                self.stop();
+                self.start();
+            }
+        } else if self.probe.is_none() && now() >= self.probe_at {
+            self.probe_at = now() + 300_000_000;
+            // À part : un disque réseau peut mettre longtemps à répondre.
+            let cfg = self.cfg.clone();
+            self.probe = Some(std::thread::spawn(move || disk(&cfg).is_ok()));
         }
     }
 
@@ -506,6 +542,28 @@ impl App {
 /// Option qui ouvre la fenêtre au lieu de l'agent.
 pub const UI: &str = "--ui";
 
+/// Programme qui enregistre en ce moment, s'il vient d'un autre dossier que celui-ci. Il a ses
+/// propres réglages : les nôtres ne lui feraient rien.
+fn other_copy() -> Option<std::path::PathBuf> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(ipc::agent()?, Some(&mut pid)) };
+    let theirs = std::path::PathBuf::from(game::program(pid, &mut None)?.path.clone());
+    let id = |p: &Path| p.parent().map(win::path_id);
+    (id(&theirs) != id(&std::env::current_exe().ok()?)).then_some(theirs)
+}
+
+/// rec lancé à la main : ouvre la fenêtre de la copie qui enregistre, ou la nôtre. Faux si
+/// l'agent d'une autre copie tourne déjà.
+pub fn open() -> bool {
+    if let Some(p) = other_copy() {
+        if std::process::Command::new(&p).arg(UI).spawn().is_ok() {
+            return false;
+        }
+    }
+    open_ui(&[]);
+    true
+}
+
 pub fn open_ui(args: &[&str]) {
     crate::update::repair();
     // Un raccourci appuyé en jeu nous donne le droit de passer devant : la fenêtre en hérite.
@@ -537,9 +595,19 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 });
             }
         }
-        // Fermeture de la session : un film ou un clip en cours est terminé proprement.
-        WM_ENDSESSION if wp.0 != 0 => {
-            with_app(App::finish);
+        // Fermeture de la session : un film ou un clip en cours est terminé proprement. Sans
+        // raison affichée, Windows ne laisserait que quelques secondes.
+        WM_QUERYENDSESSION => {
+            if with_app(|a| a.film.is_some() || a.saves.iter().any(|s| !s.is_finished())).unwrap_or(false) {
+                let _ = ShutdownBlockReasonCreate(h, w!("Vidéo en cours d'écriture"));
+            }
+            return LRESULT(1);
+        }
+        WM_ENDSESSION => {
+            if wp.0 != 0 {
+                with_app(App::finish);
+            }
+            let _ = ShutdownBlockReasonDestroy(h);
         }
         ipc::WM_CMD => match wp.0 {
             ipc::STATUS => return LRESULT(with_app(|a| a.status().pack()).unwrap_or(0)),
@@ -659,8 +727,12 @@ pub fn run() -> windows::core::Result<bool> {
             failures: 0,
             retry_at: 0,
             history: Default::default(),
+            probe: None,
+            probe_at: 0,
             taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
         };
+        // Reçu même si rec tourne avec plus de droits que l'explorateur.
+        let _ = ChangeWindowMessageFilterEx(hwnd, app.taskbar_created, MSGFLT_ALLOW, None);
         app.draw();
         // Restes d'une coupure : films à récupérer, clips inachevés à effacer. À part : un
         // dossier réseau peut mettre longtemps à répondre au démarrage de Windows.
@@ -673,6 +745,7 @@ pub fn run() -> windows::core::Result<bool> {
                 }
             }
             clip::sweep(&root, start);
+            store::sweep(&root);
         });
         app.register_hotkeys();
         if !stale {

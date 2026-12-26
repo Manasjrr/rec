@@ -310,6 +310,79 @@ impl Desk {
 }
 
 /// Tout ce qui dépend de la taille de l'écran source.
+/// Conversion du bureau en NV12 par deux dessins. Même résultat que le processeur vidéo de
+/// Windows, à l'arrondi près, pour un coût bien moindre en jeu.
+struct Converter {
+    vs: ID3D11VertexShader,
+    ps: [ID3D11PixelShader; 2],
+    sampler: ID3D11SamplerState,
+    image: ID3D11ShaderResourceView,
+    /// Luminosité et couleur de chaque surface à encoder.
+    outs: Vec<[ID3D11RenderTargetView; 2]>,
+}
+
+impl Converter {
+    fn new(dev: &ID3D11Device, desk: &Desk, nv12: &[ID3D11Texture2D]) -> WResult<Self> {
+        let pixel = |code: &[u8]| -> WResult<ID3D11PixelShader> {
+            let mut p = None;
+            unsafe { dev.CreatePixelShader(code, None, Some(&mut p))? };
+            Ok(p.unwrap())
+        };
+        let plane = |t: &ID3D11Texture2D, format| -> WResult<ID3D11RenderTargetView> {
+            let d = D3D11_RENDER_TARGET_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+                ..Default::default()
+            };
+            let mut v = None;
+            unsafe { dev.CreateRenderTargetView(t, Some(&d), Some(&mut v))? };
+            Ok(v.unwrap())
+        };
+        let outs = nv12
+            .iter()
+            .map(|t| Ok([plane(t, DXGI_FORMAT_R8_UNORM)?, plane(t, DXGI_FORMAT_R8G8_UNORM)?]))
+            .collect::<WResult<_>>()?;
+        let ps = [pixel(include_bytes!("convert_y.cso"))?, pixel(include_bytes!("convert_uv.cso"))?];
+        let (mut vs, mut sampler, mut image) = (None, None, None);
+        unsafe {
+            dev.CreateVertexShader(include_bytes!("convert_vs.cso"), None, Some(&mut vs))?;
+            dev.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            dev.CreateShaderResourceView(&desk.tex, None, Some(&mut image))?;
+        }
+        Ok(Self { vs: vs.unwrap(), ps, sampler: sampler.unwrap(), image: image.unwrap(), outs })
+    }
+
+    fn draw(&self, c: &ID3D11DeviceContext, desk: &Desk, out: usize) {
+        unsafe {
+            c.OMSetBlendState(None, None, u32::MAX);
+            c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            c.VSSetShader(&self.vs, None);
+            c.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            for (i, target) in self.outs[out].iter().enumerate() {
+                // La cible d'abord : le curseur vient peut-être d'être dessiné sur l'image lue.
+                c.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+                c.PSSetShaderResources(0, Some(&[Some(self.image.clone())]));
+                let (w, h) = ((desk.w >> i) as f32, (desk.h >> i) as f32);
+                c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: w, Height: h, MaxDepth: 1.0, ..Default::default() }]));
+                c.PSSetShader(&self.ps[i], None);
+                c.Draw(3, 0);
+            }
+            c.OMSetRenderTargets(None, None);
+            c.PSSetShaderResources(0, Some(&[None]));
+        }
+    }
+}
+
 struct Source {
     desk: Desk,
     /// Quarts de tour de l'écran, vers la droite.
@@ -317,13 +390,18 @@ struct Source {
     vp: ID3D11VideoProcessor,
     input: ID3D11VideoProcessorInputView,
     outs: Vec<ID3D11VideoProcessorOutputView>,
+    /// Absent si l'image doit être réduite ou tournée : le processeur vidéo s'en charge.
+    converter: Option<Converter>,
 }
+
+const NVIDIA: u32 = 0x10DE;
 
 struct Gpu {
     dev: ID3D11Device,
     ctx: ID3D11DeviceContext,
     vdev: ID3D11VideoDevice,
     vctx: ID3D11VideoContext1,
+    nvidia: bool,
 }
 
 impl Gpu {
@@ -350,7 +428,8 @@ impl Gpu {
             // Nos copies, minuscules, passent avant le rendu du jeu : pas d'images perdues
             // quand la carte est saturée.
             let _ = dev.cast::<IDXGIDevice>()?.SetGPUThreadPriority(7);
-            Ok(Self { vdev: dev.cast()?, vctx: ctx.cast()?, dev, ctx })
+            let nvidia = adapter.GetDesc1()?.VendorId == NVIDIA;
+            Ok(Self { vdev: dev.cast()?, vctx: ctx.cast()?, dev, ctx, nvidia })
         }
     }
 
@@ -403,11 +482,18 @@ impl Gpu {
             let (dx, dy) = ((out.0 as i32 - dw) / 2, (out.1 as i32 - dh) / 2);
             let dst = RECT { left: dx, top: dy, right: dx + dw, bottom: dy + dh };
             self.vctx.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
-            Ok(Source { desk, rot, vp, input: input.unwrap(), outs })
+            let converter = (self.nvidia && rot == 0 && out == (desk.w, desk.h))
+                .then(|| Converter::new(&self.dev, &desk, nv12).ok())
+                .flatten();
+            Ok(Source { desk, rot, vp, input: input.unwrap(), outs, converter })
         }
     }
 
     fn convert(&self, s: &Source, out: usize) -> WResult<()> {
+        if let Some(c) = &s.converter {
+            c.draw(&self.ctx, &s.desk, out);
+            return Ok(());
+        }
         let stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: std::mem::ManuallyDrop::new(Some(s.input.clone())),
@@ -471,6 +557,31 @@ impl Screens {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Définition du bureau changée pour de bon : les clips doivent prendre la nouvelle. Celle
+/// qu'un jeu impose le temps d'une partie ne compte pas, Windows ne l'inscrit pas.
+struct Resized {
+    from: Option<(u32, u32)>,
+    check_at: i64,
+    since: Option<i64>,
+}
+
+impl Resized {
+    /// Vrai quand la taille des clips `differs` depuis 10 s ; Windows laisse 15 s pour annuler.
+    fn due(&mut self, t: i64, size: impl FnOnce() -> Option<(u32, u32)>, differs: impl FnOnce((u32, u32)) -> bool) -> bool {
+        if t < self.check_at {
+            return false;
+        }
+        self.check_at = t + 20_000_000;
+        match size() {
+            Some(s) if self.from.is_some_and(|f| f != s) && differs(s) => t - *self.since.get_or_insert(t) >= 100_000_000,
+            _ => {
+                self.since = None;
+                false
+            }
+        }
     }
 }
 
@@ -620,7 +731,6 @@ enum Encoder {
 
 impl Encoder {
     fn new(dev: &ID3D11Device, adapter: &IDXGIAdapter1, p: &Params) -> Result<Self, Error> {
-        const NVIDIA: u32 = 0x10DE;
         let nvidia = unsafe { adapter.GetDesc1()? }.VendorId == NVIDIA;
         // Développement seulement : le pilote NVIDIA offre aussi un encodeur à Media Foundation.
         #[cfg(debug_assertions)]
@@ -667,6 +777,8 @@ impl Encoder {
     /// Encode une surface et range dans la mémoire les images terminées.
     fn encode(&mut self, surface: usize, frame: i64, codec: Codec, out: (u32, u32), sh: &Shared) -> Result<(), Error> {
         let push = |f, key, slices, data: &[u8]| {
+            // En très grand, le HEVC peut arriver en plusieurs tranches sans que ce soit annoncé.
+            let slices = if codec == Codec::Hevc { u32::MAX } else { slices };
             bitstream::packet(codec, data, slices, |parts| sh.video.lock().unwrap().push(f, key, parts))
         };
         match self {
@@ -713,10 +825,12 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
     let gpu = Gpu::new(&mon.adapter)?;
     // Un jeu a pu changer la définition juste avant : celle du bureau compte, si elle est plus
     // grande, sinon tous les clips suivants resteraient petits.
-    let (w, h) = win::lasting_size(&mon.name)
+    let lasting = win::lasting_size(&mon.name);
+    let (w, h) = lasting
         .filter(|(w, h)| (*w > mon.width || *h > mon.height) && (w > h) == (mon.width > mon.height))
         .unwrap_or((mon.width, mon.height));
     let out = output_size(w, h, cfg.height, cfg.codec);
+    let mut resized = Resized { from: lasting, check_at: 0, since: None };
     let mut enc = Encoder::new(
         &gpu.dev,
         &mon.adapter,
@@ -748,6 +862,8 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
     let index = |t: i64| (t - sh.t0) * fps / 10_000_000;
     let mut src = None;
     let mut current = None;
+    // Image reçue mais pas encore convertie, faute de surface libre.
+    let mut dirty = true;
     let mut frame = index(now()) + 1;
     while !sh.stop.load(Relaxed) {
         timer.wait_until(sh.t0 + (frame * 10_000_000 + fps - 1) / fps);
@@ -758,7 +874,12 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         // En retard, on saute des images plutôt que de décaler le son.
         frame += late.max(0);
         screens.follow(cfg, &mon.name, &mut grabber.output)?;
-        if grabber.grab(&gpu, &mut src, out, &nv12)? || current.is_none() {
+        let size = |(w, h)| output_size(w, h, cfg.height, cfg.codec);
+        if resized.due(now(), || win::lasting_size(&mon.name), |s| size(s) != out) {
+            return Err("changement de définition".into());
+        }
+        dirty |= grabber.grab(&gpu, &mut src, out, &nv12)?;
+        if dirty {
             if let (Some(s), Some(free)) = (&mut src, enc.free_surface()) {
                 let size = (s.desk.w, s.desk.h);
                 let cursor = grabber
@@ -769,6 +890,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
                 s.desk.set_cursor(&gpu.dev, &gpu.ctx, &painter, cursor)?;
                 gpu.convert(s, free)?;
                 current = Some(free);
+                dirty = false;
             }
         }
         if let Some(c) = current {
@@ -805,6 +927,25 @@ mod tests {
             let (a, b) = size(w, 1440, 0);
             assert!(a <= 4096 && b <= 4096 && a % 2 == 0 && b % 2 == 0, "{w} : {a} x {b}");
         }
+    }
+
+    #[test]
+    fn definition_changee_pour_de_bon() {
+        let s = 10_000_000;
+        let new = || Resized { from: Some((1920, 1080)), check_at: 0, since: None };
+        let due = |r: &mut Resized, t: i64, size| r.due(t * s, || Some(size), |x| x != (1920, 1080));
+        let mut r = new();
+        assert!((0..60).all(|t| !due(&mut r, t, (1920, 1080))));
+        assert!((60..70).all(|t| !due(&mut r, t, (2560, 1440))));
+        assert!((70..74).any(|t| due(&mut r, t, (2560, 1440))));
+        // Revenue avant 10 s : rien ne redémarre, et le compte repart de zéro.
+        let mut r = new();
+        assert!((0..8).all(|t| !due(&mut r, t, (2560, 1440))));
+        assert!((8..12).all(|t| !due(&mut r, t, (1920, 1080))));
+        assert!((12..20).all(|t| !due(&mut r, t, (2560, 1440))));
+        // Clips limités en hauteur : leur taille ne change pas, inutile de redémarrer.
+        let mut r = new();
+        assert!((0..60).all(|t| !r.due(t * s, || Some((3840, 2160)), |_| false)));
     }
 
     /// Chaque point du curseur, couché puis redressé avec l'écran, retombe où il était.
@@ -854,8 +995,43 @@ mod tests {
         }
     }
 
+    /// Notre conversion rend la même image que celle de Windows, à l'arrondi près.
+    #[test]
+    #[ignore = "demande une carte graphique"]
+    fn conversion_comme_celle_de_windows() {
+        let gpu = Gpu::new(&win::monitors().unwrap()[0].adapter).unwrap();
+        let (w, h) = (640, 360);
+        let mut n = 1u32;
+        let px: Vec<u8> = (0..w * h)
+            .flat_map(|_| {
+                n = n.wrapping_mul(1664525).wrapping_add(1013904223);
+                [(n >> 8) as u8, (n >> 16) as u8, (n >> 24) as u8, 255]
+            })
+            .collect();
+        let image = texture(&gpu.dev, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE, Some(&px)).unwrap();
+        let result = |ours: bool| {
+            let nv12 = texture(&gpu.dev, w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET, None).unwrap();
+            let mut s = gpu.source(w, h, 0, (w, h), std::slice::from_ref(&nv12)).unwrap();
+            assert_eq!(s.converter.is_some(), gpu.nvidia);
+            s.converter = s.converter.filter(|_| ours);
+            s.desk.update(&gpu.ctx, &image);
+            gpu.convert(&s, 0).unwrap();
+            planes(&gpu.dev, &gpu.ctx, &nv12)
+        };
+        let (a, b) = (result(true), result(false));
+        assert_eq!(a.len(), (w * h * 3 / 2) as usize);
+        assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 1));
+    }
+
     /// Luminosité de chaque pixel d'une texture NV12.
     fn luma(dev: &ID3D11Device, c: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Vec<u8> {
+        let mut o = planes(dev, c, t);
+        o.truncate(o.len() * 2 / 3);
+        o
+    }
+
+    /// Luminosité puis couleur d'une texture NV12.
+    fn planes(dev: &ID3D11Device, c: &ID3D11DeviceContext, t: &ID3D11Texture2D) -> Vec<u8> {
         unsafe {
             let mut d = D3D11_TEXTURE2D_DESC::default();
             t.GetDesc(&mut d);
@@ -867,7 +1043,7 @@ mod tests {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             c.Map(&s, 0, D3D11_MAP_READ, 0, Some(&mut m)).unwrap();
             let row = |y| std::slice::from_raw_parts(m.pData.cast::<u8>().add(y * m.RowPitch as usize), d.Width as usize);
-            let o = (0..d.Height as usize).flat_map(|y| row(y).to_vec()).collect();
+            let o = (0..d.Height as usize * 3 / 2).flat_map(|y| row(y).to_vec()).collect();
             c.Unmap(&s, 0);
             o
         }

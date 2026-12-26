@@ -45,16 +45,16 @@ fn title_of(h: HWND) -> String {
 
 /// Dernier programme vu au premier plan. Son chemin et son nom de produit, longs à obtenir,
 /// ne changent pas tant qu'il tourne : ils ne sont demandés qu'une fois.
-struct Program {
+pub struct Program {
     pid: u32,
     /// Heure de création : Windows réutilise les numéros de processus.
     born: Option<(u32, u32)>,
-    path: String,
+    pub path: String,
     /// Rien avant d'avoir été demandé ; beaucoup de programmes n'en ont pas.
     product: Option<Option<String>>,
 }
 
-fn program(pid: u32, seen: &mut Option<Program>) -> Option<&mut Program> {
+pub fn program(pid: u32, seen: &mut Option<Program>) -> Option<&mut Program> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut c, mut e, mut k, mut u) = Default::default();
@@ -163,7 +163,9 @@ fn identify(path: &str, title: &str, fullscreen: bool, product: impl FnOnce() ->
             return folder(i + 1);
         }
     }
-    let lib = parts.iter().rposition(|p| LIBRARIES.contains(&p.to_lowercase().as_str()));
+    // Un compte Windows peut s'appeler « Jeux » : ce n'est pas une bibliothèque.
+    let account = |i: usize| i > 0 && parts[i - 1].eq_ignore_ascii_case("Users");
+    let lib = (0..parts.len()).rev().find(|&i| LIBRARIES.contains(&parts[i].to_lowercase().as_str()) && !account(i));
     if let Some(n) = lib.and_then(folder) {
         if !matches!(n.to_lowercase().as_str(), "launcher" | "riot client") {
             return Some(n);
@@ -244,6 +246,8 @@ mod tests {
         assert_eq!(id(r"C:\Program Files\Google\Chrome\chrome.exe", "", true), None);
         assert_eq!(id(r"C:\j\bin\javaw.exe", "Éditeur", true), None);
         assert_eq!(id(r"C:\Truc\outil.exe", "", false), None);
+        assert_eq!(id(r"C:\Users\Jeux\AppData\Local\X\x.exe", "", false), None);
+        assert_eq!(id(r"C:\Users\Jeux\Games\Tetris\t.exe", "", false), Some("Tetris".into()));
         assert_eq!(id(r"E:\Riot Games\Riot Client\Autre.exe", "", false), None);
         assert_eq!(id(r"D:\Epic Games\Launcher\x\Autre.exe", "", true), None);
     }

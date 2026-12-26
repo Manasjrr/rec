@@ -10,7 +10,9 @@
     $dossier = Join-Path $env:LOCALAPPDATA 'Programs\rec'
     $menu = [Environment]::GetFolderPath('Programs')
 
-    if (Get-Process rec -ErrorAction SilentlyContinue) {
+    # Un autre compte ouvert sur ce PC peut avoir le sien : il ne compte pas.
+    $session = (Get-Process -Id $PID).SessionId
+    if (Get-Process rec -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session }) {
         Write-Host 'rec est déjà ouvert. Pour le mettre à jour : Réglages, Application, Mettre à jour.'
         return
     }
@@ -33,10 +35,21 @@
     }
     Move-Item $neuf $exe -Force
 
-    $lien = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $menu 'rec.lnk'))
-    $lien.TargetPath = $exe
-    $lien.WorkingDirectory = $dossier
-    $lien.Save()
-    Start-Process $exe
-    Write-Host "rec est installé dans $dossier. Tu le retrouves dans le menu Démarrer."
+    $qui = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+    if ($qui.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        # Par l'explorateur, rec garde des droits normaux : sa fenêtre et lui se parlent.
+        Start-Process explorer.exe "`"$exe`""
+    } else {
+        Start-Process $exe
+    }
+    try {
+        $lien = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $menu 'rec.lnk'))
+        $lien.TargetPath = $exe
+        $lien.WorkingDirectory = $dossier
+        $lien.Save()
+        Write-Host "rec est installé dans $dossier. Tu le retrouves dans le menu Démarrer."
+    } catch {
+        # Le nom du compte contient des lettres que cet outil de Windows refuse.
+        Write-Host "rec est installé dans $dossier, sans raccourci dans le menu Démarrer."
+    }
 }

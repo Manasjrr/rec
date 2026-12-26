@@ -43,7 +43,7 @@ la place de ceux de Windows.
 | Taille | **6,6 Mo** | 611 Mo | 131 Mo |
 | Clip le plus long | **1 h** | [20 min](https://www.digitaltrends.com/computing/use-nvidia-shadowplay-for-recording-gameplay/) | [10 min](https://medal.tv/features) |
 | Où attendent tes minutes | disque ou mémoire vive | [disque](https://nlog.us/articles/is-nvidia-instant-replay-wearing-out-your-ssd) | [disque ou mémoire vive](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) |
-| Images perdues en jeu | 3 % | [1 à 3 %](https://gamerhardware.org/how-to-record-gameplay-pc/) | [4 à 8 %](https://gamerhardware.org/how-to-record-gameplay-pc/) |
+| Images perdues en jeu | 1 à 2 % | [1 à 3 %](https://gamerhardware.org/how-to-record-gameplay-pc/) | [4 à 8 %](https://gamerhardware.org/how-to-record-gameplay-pc/) |
 | Cartes graphiques | NVIDIA, AMD, Intel | NVIDIA | [NVIDIA, AMD, Intel](https://medal.tv/features) |
 | Publicité, filigrane | aucun | aucun | [oui, sauf abonnement](https://medal.tv/premium) |
 | Montage et partage en ligne | bientôt | non | oui |

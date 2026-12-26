@@ -23,8 +23,8 @@ fn main() {
         "--quit" => ipc::send(ipc::QUIT),
         agent::UI => ui::run().map_err(|e| win::log(format!("fenêtre impossible : {e}"))).is_ok(),
         _ => {
-            if arg != "--agent" {
-                agent::open_ui(&[]);
+            if arg != "--agent" && !agent::open() {
+                return;
             }
             agent::run().map_err(|e| win::log(format!("démarrage impossible : {e}"))).is_ok()
         }

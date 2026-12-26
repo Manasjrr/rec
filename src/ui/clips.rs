@@ -91,6 +91,7 @@ impl Ui {
     }
 
     pub fn library(&mut self, ui: &mut egui::Ui) {
+        self.menu_open = Popup::is_any_open(ui.ctx());
         let clips = self.clips.clone();
         let shown: Vec<&Clip> = clips.iter().filter(|c| self.game.as_ref().is_none_or(|g| *g == c.game)).collect();
         // La couleur de chaque jeu vient de son clip le plus récent.
@@ -165,13 +166,21 @@ impl Ui {
         }
         star(p, c - vec2(0.0, 74.0), 20.0, GOLD, 0.7);
         p.text(c, Align2::CENTER_CENTER, "Aucun clip pour l'instant", title(32.0), BONE);
-        let t = format!("En jeu, appuie sur ce raccourci :\nles {} arrivent ici, rangées par jeu et par jour.", last_words(self.saved.duration_s));
+        let taken = self.refused(Action::Save);
+        let t = if taken {
+            "Un autre logiciel utilise déjà ton raccourci :\nchoisis-en un autre dans Réglages, Raccourcis.".into()
+        } else {
+            format!("En jeu, appuie sur ce raccourci :\nles {} arrivent ici, rangées par jeu et par jour.", last_words(self.saved.duration_s))
+        };
         let g = p.layout_job({
             let mut j = text::LayoutJob::simple(t, text(16.5), SOFT, 520.0);
             j.halign = Align::Center;
             j
         });
         p.galley(c + vec2(0.0, 34.0), g, SOFT);
+        if taken {
+            return;
+        }
         let keys = hotkey_text(self.saved.hotkey);
         let ghost = keycaps(&p.with_clip_rect(Rect::NOTHING), Pos2::ZERO, &keys, 17.0, BONE);
         keycaps(p, c + vec2(-ghost.width() / 2.0, 122.0), &keys, 17.0, BONE);
@@ -212,7 +221,7 @@ impl Ui {
             play(p, at, 20.0, BONE.gamma_multiply(k));
         }
         focus(p, &resp, img.shrink(8.0), 4.0);
-        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() && !self.menu_open {
             self.play(&c.path);
         }
 
@@ -310,7 +319,7 @@ impl Ui {
         }
 
         let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
-        if resp.clicked() {
+        if resp.clicked() && !self.menu_open {
             self.play(&c.path);
         }
         Popup::menu(&more).show(|ui| self.menu(ui, c));
@@ -318,9 +327,14 @@ impl Ui {
     }
 
     fn play(&mut self, p: &Path) {
+        if self.played.as_ref().is_some_and(|(last, t)| last == p && t.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
         if !library::open(p) {
             self.say("Impossible d'ouvrir ce clip");
         }
+        // Après l'ouverture, qui peut elle-même prendre plus longtemps qu'un double-clic.
+        self.played = Some((p.to_path_buf(), Instant::now()));
     }
 
     fn menu(&mut self, ui: &mut egui::Ui, c: &Clip) {

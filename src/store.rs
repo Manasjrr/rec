@@ -59,6 +59,17 @@ impl Drop for Slab {
     }
 }
 
+/// Efface les tampons laissés par une coupure de courant. Un tampon encore ouvert refuse
+/// d'être effacé.
+pub fn sweep(dir: &Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let n = f.file_name();
+        if n.to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".tmp")) {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Store {
     shelf: Arc<Shelf>,
@@ -69,13 +80,7 @@ impl Store {
     /// Ouvre un tampon neuf dans `dir`. Windows l'efface à la fermeture, même après un plantage.
     pub fn open(dir: &Path) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
-        // Restes d'une coupure de courant. Un tampon encore ouvert refuse d'être effacé.
-        for f in std::fs::read_dir(dir)?.flatten() {
-            let n = f.file_name();
-            if n.to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".tmp")) {
-                let _ = std::fs::remove_file(f.path());
-            }
-        }
+        sweep(dir);
         let file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -167,5 +172,33 @@ impl Store {
         while self.shelf.waiting.load(Relaxed) > 0 {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Une coupure de courant laisse un tampon caché : il s'efface, jamais celui en service.
+    #[test]
+    fn vieux_tampon_efface() {
+        let dir = std::env::temp_dir().join(format!("rec-balai-{}", std::process::id()));
+        let s = Store::open(&dir).unwrap();
+        s.put(vec![7; BLOCK]);
+        s.settle();
+        std::fs::write(dir.join(format!("{PREFIX}1-1.tmp")), b"x").unwrap();
+        std::fs::write(dir.join("autre.tmp"), b"x").unwrap();
+        let names = || {
+            let mut v: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|f| f.file_name().into_string().unwrap()).collect();
+            v.sort();
+            v
+        };
+        assert_eq!(names().len(), 3);
+        sweep(&dir);
+        assert!(names().len() == 2 && names()[0] == "autre.tmp" && !names()[1].ends_with("-1-1.tmp"));
+        drop(s);
+        std::fs::remove_file(dir.join("autre.tmp")).unwrap();
+        // Le fil d'écriture ferme le fichier juste après.
+        assert!((0..100).any(|_| { std::thread::sleep(std::time::Duration::from_millis(20)); std::fs::remove_dir(&dir).is_ok() }));
     }
 }

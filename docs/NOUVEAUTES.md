@@ -1,7 +1,11 @@
-- rec garde maintenant tes dernières minutes sur le disque, et non plus en mémoire vive : environ 160 Mo de mémoire au lieu de 650 en jeu. Tes clips sont identiques. Si tes réglages ont déjà été enregistrés avec Mémoire vive, ils ne changent pas : choisis Disque dans Réglages › Clip.
-- En échange, rec écrit sans arrêt sur le disque des clips. Pour l'éviter, choisis Mémoire vive au même endroit.
-- Si ce disque est plein ou débranché, rec se sert de la mémoire vive au lieu de ne rien enregistrer.
-- Réglages › Clip explique mieux la différence entre Disque et Mémoire vive, avec ShadowPlay et Medal comme repères.
+- **Moins d'images perdues en jeu** sur NVIDIA : 1 à 2 %. Tes clips gardent la même qualité.
+- Après une coupure de courant, un gros fichier caché ne peut plus rester sur le disque et empêcher rec d'enregistrer.
+- Un enregistrement est mieux protégé si le courant saute juste après son arrêt, ou si tu éteins le PC pendant son écriture.
+- Disque des clips absent au démarrage : rec retourne dessus dès qu'il répond.
+- Les clips suivent la nouvelle taille quand tu changes la définition de l'écran.
+- Deux copies de rec sur le PC : c'est la fenêtre de celle qui enregistre qui s'ouvre.
+- Fenêtre : un double-clic n'ouvre plus un clip deux fois, fermer un menu ne lance plus un autre clip, le bouton pause répond tout de suite, et « Démarrer avec Windows » s'applique même si rec est arrêté.
+- L'installation marche avec tous les noms de compte Windows, et quand rec tourne déjà sur un autre compte du PC.
 
 **AMD et Intel :** acceptés depuis la 0.4.0, mais pas encore essayés sur une vraie carte de ces marques. Si rec n'enregistre pas chez toi, ouvre un [ticket](https://github.com/Manasjrr/rec/issues) avec le nom de ta carte et le contenu de `rec.log`, à côté de `rec.exe` (efface ton nom s'il apparaît dans un dossier).
 

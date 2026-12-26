@@ -85,6 +85,8 @@ struct Ui {
     page: usize,
     saved: Config,
     draft: Config,
+    /// Les réglages n'ont pas pu être lus : ceux affichés ne doivent pas remplacer les vrais.
+    blind: bool,
     monitors: Vec<Screen>,
     screens_at: Instant,
     clips: Arc<Vec<Clip>>,
@@ -97,6 +99,10 @@ struct Ui {
     spaces: HashMap<PathBuf, Space>,
     game: Option<String>,
     to_top: bool,
+    /// Un menu était ouvert au début de l'image : un clic à côté ne fait que le fermer.
+    menu_open: bool,
+    /// Dernier clip ouvert, pour qu'un double-clic ne l'ouvre pas deux fois.
+    played: Option<(PathBuf, Instant)>,
     thumbs: Images,
     posters: Images,
     grain: TextureHandle,
@@ -336,8 +342,9 @@ impl Ui {
             }
         });
         let read = Config::load();
-        let hello = if read.is_none() {
-            Some("Un autre programme tient tes réglages. Ferme cette fenêtre et rouvre-la avant de les changer.".into())
+        let blind = read.is_none();
+        let hello = if blind {
+            Some(BLIND.into())
         } else {
             updated.then(|| format!("rec est à jour : version {}", rec::update::VERSION))
         };
@@ -346,12 +353,13 @@ impl Ui {
             c.sanitize();
             c
         });
-        let news = upgrade::News::new(&cc.egui_ctx, cfg.updates);
+        let news = upgrade::News::new(&cc.egui_ctx, cfg.updates && !blind);
         Self {
             tab: if std::env::args().any(|a| a == "--settings") { Tab::Settings } else { Tab::Clips },
             page: 0,
             draft: cfg.clone(),
             saved: cfg,
+            blind,
             monitors: screens(),
             screens_at: Instant::now(),
             clips: Arc::default(),
@@ -362,6 +370,8 @@ impl Ui {
             spaces: HashMap::new(),
             game: None,
             to_top: false,
+            menu_open: false,
+            played: None,
             thumbs: HashMap::new(),
             posters: HashMap::new(),
             grain: grain(&cc.egui_ctx),
@@ -408,6 +418,10 @@ impl Ui {
                 self.next_scan = t + Duration::from_millis(600);
             }
             self.next_poll = t + Duration::from_secs(1);
+            if let Some(c) = (self.blind && Config::reachable()).then(Config::load).flatten() {
+                (self.saved, self.draft, self.blind) = (c.clone(), c, false);
+                (self.loaded, self.away, self.outdated, self.next_scan) = (false, false, self.scanning, t);
+            }
         }
         if t >= self.next_scan && !self.scanning {
             self.scanning = true;
@@ -772,6 +786,9 @@ impl Ui {
     }
 
     fn apply(&mut self) {
+        if self.blind {
+            return self.say(BLIND);
+        }
         self.draft.sanitize();
         match self.draft.save() {
             Ok(()) => {
@@ -782,6 +799,12 @@ impl Ui {
                 self.next_scan = Instant::now();
                 self.next_poll = Instant::now() + Duration::from_millis(400);
                 let live = ipc::send(ipc::RELOAD);
+                // D'ordinaire, c'est l'agent qui s'inscrit au démarrage de Windows.
+                if !live && std::env::var_os("REC_HOME").is_none() {
+                    if let Err(e) = win::set_autostart(self.saved.autostart) {
+                        win::log(format!("démarrage automatique : {e}"));
+                    }
+                }
                 self.say(if live { "Réglages appliqués" } else { "Réglages enregistrés" });
             }
             Err(e) => self.say(format!("Réglages non enregistrés : {e}")),
@@ -917,8 +940,12 @@ impl eframe::App for Ui {
             ui.painter().rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, veil(40)), StrokeKind::Inside);
         }
         edges(&ctx);
+        // Un clic a pu avancer la prochaine question à l'agent.
+        ctx.request_repaint_after(self.next_poll.saturating_duration_since(Instant::now()) + Duration::from_millis(5));
     }
 }
+
+const BLIND: &str = "Un autre programme tient tes réglages. Ils s'afficheront dès qu'il les aura rendus.";
 
 /// Fermée pour laisser la place à la nouvelle version.
 static LEAVING: AtomicBool = AtomicBool::new(false);

@@ -196,6 +196,8 @@ impl Files {
             return Err(io::Error::other("aucune image"));
         }
         let s = self.index.close(&mut f, &self.head)?;
+        // Sur le disque pour de bon avant d'effacer le journal, seul recours après une coupure.
+        f.sync_all()?;
         drop(f);
         Ok((place(root, &self.tmp, &self.head)?, s))
     }
@@ -268,17 +270,27 @@ pub fn repair(root: &Path, tmp: &Path) -> io::Result<(PathBuf, f64)> {
     }
     f.set_len(index.end)?;
     let s = index.close(&mut f, &head)?;
+    f.sync_all()?;
     drop(f);
     Ok((place(root, tmp, &head)?, s))
 }
 
-/// Films restés en plan, commencés avant l'instant `before`.
+/// Films restés en plan, commencés avant l'instant `before`. Efface au passage les journaux
+/// dont le film est déjà rangé.
 pub fn leftovers(root: &Path, before: std::time::SystemTime) -> Vec<PathBuf> {
-    let all = std::fs::read_dir(root).into_iter().flatten().flatten();
-    all.filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(".tmp")))
-        .filter(|f| f.metadata().and_then(|m| m.created()).is_ok_and(|t| t < before))
-        .map(|f| f.path())
-        .collect()
+    let old = |end: &str| -> Vec<PathBuf> {
+        let all = std::fs::read_dir(root).into_iter().flatten().flatten();
+        all.filter(|f| f.file_name().to_str().is_some_and(|n| n.starts_with(PREFIX) && n.ends_with(end)))
+            .filter(|f| f.metadata().and_then(|m| m.created()).is_ok_and(|t| t < before))
+            .map(|f| f.path())
+            .collect()
+    };
+    for log in old(".idx") {
+        if matches!(log.with_extension("tmp").try_exists(), Ok(false)) {
+            let _ = std::fs::remove_file(log);
+        }
+    }
+    old(".tmp")
 }
 
 /// Où en est la lecture d'un tampon.
@@ -520,7 +532,11 @@ mod tests {
         File::options().append(true).open(&tmp).unwrap().write_all(&[0; 99]).unwrap();
         let later = std::time::SystemTime::now() + Duration::from_secs(9);
         assert!(leftovers(&root, std::time::SystemTime::UNIX_EPOCH).is_empty(), "film en cours pris pour un reste");
+        // Journal d'un film déjà rangé : effacé. Celui d'un film à récupérer reste.
+        let orphan = root.join(format!("{PREFIX}seul.idx"));
+        std::fs::write(&orphan, b"x").unwrap();
         assert_eq!(leftovers(&root, later), [tmp.clone()]);
+        assert!(!orphan.exists() && journal(&tmp).exists());
         let (path, s) = repair(&root, &tmp).unwrap();
         assert_eq!(s, 10.0);
         assert_eq!(mp4::read_duration(&path).unwrap(), 10.0);

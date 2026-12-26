@@ -87,7 +87,9 @@ En contrepartie, le disque écrit sans arrêt : au plus 14,9 Go par heure à 22 
 par jour, cela fait 3,6 % par an des 600 To garantis pour un SSD courant de 1 To.
 
 Si le disque est plein ou débranché, les minutes restent en mémoire vive, tant qu'elles
-prennent moins du quart de celle du PC : mieux vaut ça que ne rien enregistrer.
+prennent moins du quart de celle du PC : mieux vaut ça que ne rien enregistrer. rec réessaie toutes
+les 30 s et retourne sur le disque dès qu'il répond, sauf si les minutes gardées montrent un jeu :
+elles seraient perdues.
 
 ### Enregistrement du début à la fin
 
@@ -120,10 +122,20 @@ ressemblance : image animée, comparée à un enregistrement à 100 Mb/s fait au
 | Débit obtenu, H.264 | 22,4 Mb/s | 22,4 Mb/s |
 | Ressemblance (SSIM), H.264 | 0,983 | 0,974 |
 
+### Conversion des couleurs
+
+L'encodeur attend du NV12, le bureau est en BGRA. Sur NVIDIA, rec le convertit par deux dessins
+(`convert.hlsl`) au lieu du processeur vidéo de Windows, qui prenait à lui seul près de la moitié des
+images perdues en jeu. Un test compare les deux sur des pixels au hasard : jamais plus d'un
+niveau d'écart sur 255. Le processeur vidéo reste utilisé quand il faut réduire ou redresser l'image, et sur
+AMD et Intel, faute de carte pour vérifier.
+
 ### Écrans particuliers
 
 Un écran pivoté est redressé par la carte graphique. En H.264, les cartes graphiques s'arrêtent à
-4096 pixels : un écran plus large est réduit à cette taille, HEVC le garde entier.
+4096 pixels : un écran plus large est réduit à cette taille, HEVC le garde entier. Une définition
+changée dans Windows depuis 10 s relance la capture à la nouvelle taille ; celle qu'un jeu impose le
+temps d'une partie ne compte pas.
 
 ### Raccourcis
 
@@ -216,13 +228,17 @@ Les deux modes côte à côte, le 24/12/2026, 2 min en 1080p 60 i/s à 22 Mb/s, 
 | Encodeur NVENC | 13 % | 13 % |
 
 Images perdues, le 24/12/2026 : un faux jeu en 1080p, sans limite d'images, garde la carte graphique
-à fond pendant que rec s'allume et s'éteint trois fois. Un second rec tournait sur l'autre écran
-pendant tout l'essai, avec comme sans.
+à fond pendant que rec s'allume et s'éteint, quatre fois par version, dans un ordre mélangé. PC au
+repos, autres logiciels fermés. La nouvelle conversion a été mesurée sur une version d'essai.
 
-| Faux jeu | Sans rec | Avec rec | Écart |
+| Faux jeu | Sans rec | Conversion de Windows (0.4.2) | Nouvelle conversion |
 |---|---:|---:|---:|
-| Léger | 209,3 i/s | 203,0 i/s | -3,0 % |
-| Lourd | 82,5 i/s | 80,3 i/s | -2,7 % |
+| Léger | 218,5 i/s | 213,0 i/s (-2,5 %) | 215,0 i/s (-1,6 %) |
+| Lourd | 86,1 i/s | 84,7 i/s (-1,7 %) | 85,0 i/s (-1,3 %) |
+
+Étape par étape, avec la conversion de Windows : ouvrir la capture 0 à 0,3 %, copier l'image environ
+0,5 %, convertir 1,1 %, encoder 0,1 à 0,8 %. Baisser la priorité de rec sur la carte graphique n'y
+change rien.
 
 Un clip d'une minute (168 Mo) se sauvegarde en 0,4 s sur un SSD.
 
