@@ -464,6 +464,7 @@ impl Ui {
                 library::open(&d.clips_dir);
             }
         });
+        self.shared_links(ui);
         self.upgrades(ui);
     }
 }

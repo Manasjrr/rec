@@ -1,5 +1,6 @@
 //! Bibliothèque : le dernier clip en grand, les autres rangés par jour.
 use super::look::*;
+use super::share::Place;
 use super::*;
 
 const LEFT: f32 = 26.0;
@@ -256,6 +257,26 @@ impl Ui {
         if button(ui, "Regarder", Kind::Gold, true).clicked() {
             self.play(&c.path);
         }
+        let ctx = ui.ctx().clone();
+        match self.shares.place(&c.path) {
+            Place::Here => {
+                if button(ui, "Partager", Kind::Quiet, true).clicked() {
+                    self.share(&ctx, c);
+                }
+            }
+            Place::Leaving => {
+                if button(ui, "Annuler l'envoi", Kind::Quiet, true).clicked() {
+                    self.stop_sharing();
+                }
+            }
+            Place::Online => {
+                if button(ui, "Copier le lien", Kind::Quiet, true).clicked() {
+                    if let Some(l) = self.shares.of(&c.path).cloned() {
+                        self.copy_link(&ctx, &l);
+                    }
+                }
+            }
+        }
         if button(ui, "Afficher dans le dossier", Kind::Quiet, true).clicked() {
             let _ = library::reveal(&c.path);
         }
@@ -356,6 +377,38 @@ impl Ui {
                 ui.close();
             }
             ui.separator();
+            let ctx = ui.ctx().clone();
+            match self.shares.place(&c.path) {
+                Place::Here => {
+                    if ui.button("Partager par un lien").clicked() {
+                        self.share(&ctx, c);
+                        ui.close();
+                    }
+                }
+                Place::Leaving => {
+                    if ui.button("Annuler l'envoi").clicked() {
+                        self.stop_sharing();
+                        ui.close();
+                    }
+                }
+                Place::Online => {
+                    if let Some(l) = self.shares.of(&c.path).cloned() {
+                        if ui.button("Copier le lien").clicked() {
+                            self.copy_link(&ctx, &l);
+                            ui.close();
+                        }
+                        if ui.button("Couper en ligne").clicked() {
+                            self.open_link(&l);
+                            ui.close();
+                        }
+                        if ui.button("Supprimer le lien").clicked() {
+                            self.ask_unshare(&l);
+                            ui.close();
+                        }
+                    }
+                }
+            }
+            ui.separator();
             if ui.button(RichText::new("Mettre à la corbeille").color(EMBER)).clicked() {
                 match library::recycle(&c.path) {
                     Some(true) => {
@@ -363,7 +416,10 @@ impl Ui {
                         // Une lecture du dossier commencée avant le ferait réapparaître.
                         self.outdated = self.scanning;
                         self.next_scan = Instant::now();
-                        self.say("Clip mis à la corbeille");
+                        self.say(match self.shares.of(&c.path) {
+                            Some(_) => "Clip mis à la corbeille. Son lien marche encore : voir Réglages, Application.",
+                            None => "Clip mis à la corbeille",
+                        });
                     }
                     Some(false) => self.say("Suppression impossible : le clip est peut-être en cours de lecture"),
                     // Refusé à la question de Windows : rien à ajouter.

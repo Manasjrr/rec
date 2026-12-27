@@ -8,6 +8,8 @@
 /config.json
 /config.json.tmp
 /config.json.illisible
+/partages.json
+/partages.json.illisible
 *.log
 /Clips/
 *.mp4

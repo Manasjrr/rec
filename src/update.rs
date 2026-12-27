@@ -1,14 +1,13 @@
 //! Mise à jour : demande à GitHub la dernière version, la télécharge, la vérifie et
 //! remplace le programme. Rien n'est installé sans que l'utilisateur l'ait demandé.
-use crate::win::{log, wide};
+use crate::http::{Fail, Request};
+use crate::win::log;
 use crate::{ipc, win};
 use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
-use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
@@ -88,69 +87,37 @@ fn parse(json: &[u8], current: &str, files: &str) -> Result<Option<Release>, Str
     Ok(Some(Release { version: a.tag_name.trim_start_matches('v').into(), notes: a.body.unwrap_or_default(), files }))
 }
 
-struct Handle(*mut core::ffi::c_void);
-
-impl Handle {
-    fn new(h: *mut core::ffi::c_void) -> Result<Self, String> {
-        if h.is_null() { Err(offline(windows::core::Error::from_thread())) } else { Ok(Self(h)) }
+fn offline(e: Fail) -> String {
+    match e {
+        Fail::Address => "adresse refusée".into(),
+        Fail::Network(e) => {
+            log(format!("mise à jour : {e}"));
+            "GitHub ne répond pas. Vérifie ta connexion et réessaie.".into()
+        }
     }
-}
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unsafe { WinHttpCloseHandle(self.0) };
-    }
-}
-
-fn offline(e: windows::core::Error) -> String {
-    log(format!("mise à jour : {e}"));
-    "GitHub ne répond pas. Vérifie ta connexion et réessaie.".into()
 }
 
 /// Lit une adresse, `limit` octets au plus. Rien si elle n'existe pas (404).
 fn get(url: &str, limit: u64, mut progress: impl FnMut(u64)) -> Result<Option<Vec<u8>>, String> {
-    let (secure, rest) = match (url.strip_prefix("https://"), url.strip_prefix("http://")) {
-        (Some(r), _) => (true, r),
-        (_, Some(r)) if cfg!(debug_assertions) => (false, r),
-        _ => return Err("adresse refusée".into()),
-    };
-    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-    let (host, port) = match host.split_once(':') {
-        Some((h, p)) => (h, p.parse().map_err(|_| "adresse refusée")?),
-        None => (host, if secure { 443 } else { 80 }),
-    };
-    unsafe {
-        let agent = wide(format!("rec/{VERSION}"));
-        let s = Handle::new(WinHttpOpen(PCWSTR(agent.as_ptr()), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, None, None, 0))?;
-        WinHttpSetTimeouts(s.0, 8000, 8000, 15000, 15000).map_err(offline)?;
-        let host = wide(host);
-        let c = Handle::new(WinHttpConnect(s.0, PCWSTR(host.as_ptr()), port, 0))?;
-        let (path, flags) = (wide(path), if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) });
-        let r = Handle::new(WinHttpOpenRequest(c.0, w!("GET"), PCWSTR(path.as_ptr()), None, None, std::ptr::null(), flags))?;
-        WinHttpSendRequest(r.0, None, None, 0, 0, 0).map_err(offline)?;
-        WinHttpReceiveResponse(r.0, std::ptr::null_mut()).map_err(offline)?;
-        let (mut code, mut n) = (0u32, 4u32);
-        let what = WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER;
-        WinHttpQueryHeaders(r.0, what, None, Some((&raw mut code).cast()), &mut n, std::ptr::null_mut()).map_err(offline)?;
-        match code {
-            200 => {}
-            404 => return Ok(None),
-            403 | 429 => return Err("GitHub demande d'attendre un peu. Réessaie dans une heure.".into()),
-            c => return Err(format!("GitHub a répondu par une erreur ({c}).")),
+    let r = Request::new("GET", url).map_err(offline)?;
+    r.send(0).map_err(offline)?;
+    match r.answer().map_err(offline)? {
+        200 => {}
+        404 => return Ok(None),
+        403 | 429 => return Err("GitHub demande d'attendre un peu. Réessaie dans une heure.".into()),
+        c => return Err(format!("GitHub a répondu par une erreur ({c}).")),
+    }
+    let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
+    loop {
+        let n = r.read(&mut buf).map_err(offline)?;
+        if n == 0 {
+            return Ok(Some(out));
         }
-        let (mut out, mut buf) = (Vec::new(), vec![0u8; 64 << 10]);
-        loop {
-            let mut n = 0;
-            WinHttpReadData(r.0, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n).map_err(offline)?;
-            if n == 0 {
-                return Ok(Some(out));
-            }
-            out.extend_from_slice(&buf[..n as usize]);
-            if out.len() as u64 > limit {
-                return Err("fichier plus gros que prévu".into());
-            }
-            progress(out.len() as u64);
+        out.extend_from_slice(&buf[..n]);
+        if out.len() as u64 > limit {
+            return Err("fichier plus gros que prévu".into());
         }
+        progress(out.len() as u64);
     }
 }
 

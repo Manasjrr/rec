@@ -2,6 +2,7 @@
 mod clips;
 mod look;
 mod settings;
+mod share;
 mod upgrade;
 
 use eframe::egui::{self, *};
@@ -125,6 +126,7 @@ struct Ui {
     /// Demandes d'affichage venues d'un second lancement.
     calls: Receiver<bool>,
     news: upgrade::News,
+    shares: share::Shares,
     ear: Ear,
     /// Choix de dossier en cours.
     picking: Option<Receiver<Option<PathBuf>>>,
@@ -388,6 +390,7 @@ impl Ui {
             keys_off: None,
             calls,
             news,
+            shares: share::Shares::new(),
             ear: Ear::default(),
             picking: None,
             message: hello.map(|m| (m, Instant::now())),
@@ -711,8 +714,10 @@ impl Ui {
         }
         memory_thread(p, track, held as f32 / self.saved.duration_s as f32, paused, live);
         let place = if self.saved.buffer == Buffer::Disk { "gardées" } else { "en mémoire" };
+        let sending = self.shares.progress();
         let (t, col) = match &self.message {
             Some((m, _)) => (m.clone(), GOLD),
+            None if sending.is_some() => (sending.unwrap_or_default(), GOLD),
             // Fenêtre étroite : l'essentiel, sans couper la phrase.
             None if live && track.width() < 265.0 => (format!("{} {place}", duration_long(held)), SOFT),
             None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
@@ -884,6 +889,7 @@ impl eframe::App for Ui {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.say("Installation en cours : rec va se rouvrir tout seul");
         }
+        self.poll_shares(ctx);
         // Les changements en attente ne se perdent pas : rec se rouvre une fois réglés.
         if self.news.installed() && !self.leaving && self.draft == self.saved {
             // `main` lance la nouvelle fenêtre une fois celle-ci fermée.
@@ -936,6 +942,7 @@ impl eframe::App for Ui {
         });
         // Après l'image, qui passe dessous.
         ui.scope_builder(UiBuilder::new().max_rect(head), |ui| self.header(ui));
+        self.share_dialogs(&ctx);
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             ui.painter().rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, veil(40)), StrokeKind::Inside);
         }
