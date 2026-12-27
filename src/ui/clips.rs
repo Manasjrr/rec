@@ -166,6 +166,20 @@ impl Ui {
             return;
         }
         star(p, c - vec2(0.0, 74.0), 20.0, GOLD, 0.7);
+        let paused = self.status.is_some_and(|s| s.paused && s.film_s.is_none());
+        if self.stopped() || paused {
+            let (t, b) = if paused { ("Les clips sont en pause", "Reprendre les clips") } else { ("Les clips sont désactivés", "Activer les clips") };
+            p.text(c, Align2::CENTER_CENTER, t, title(32.0), BONE);
+            let why = format!("Une fois activés, rec garde tes {} en continu.", last_words(self.saved.duration_s));
+            p.text(c + vec2(0.0, 45.0), Align2::CENTER_CENTER, why, text(16.5), SOFT);
+            p.text(c + vec2(0.0, 65.0), Align2::CENTER_CENTER, "Un appui sur ton raccourci en fait un clip.", text(16.5), SOFT);
+            let r = Rect::from_center_size(c + vec2(0.0, 116.0), vec2(200.0, 38.0));
+            let b = ui.scope_builder(UiBuilder::new().max_rect(r).layout(Layout::top_down(Align::Center)), |ui| button(ui, b, Kind::Gold, true));
+            if b.inner.clicked() {
+                self.wake();
+            }
+            return;
+        }
         p.text(c, Align2::CENTER_CENTER, "Aucun clip pour l'instant", title(32.0), BONE);
         let taken = self.refused(Action::Save);
         let t = if taken {
@@ -277,7 +291,11 @@ impl Ui {
                 }
             }
         }
-        if button(ui, "Afficher dans le dossier", Kind::Quiet, true).clicked() {
+        if button(ui, "Couper", Kind::Quiet, true).clicked() {
+            self.cut(c);
+        }
+        // Fenêtre étroite : il reste dans le menu.
+        if r.width() > 700.0 && button(ui, "Afficher dans le dossier", Kind::Quiet, true).clicked() {
             let _ = library::reveal(&c.path);
         }
         let more = round(ui, 38.0, dots);
@@ -318,9 +336,21 @@ impl Ui {
         if k > 0.0 {
             p.circle_filled(img.center(), 21.0, Color32::from_black_alpha((165.0 * k) as u8));
             play(p, img.center(), 13.0, BONE.gamma_multiply(k));
-            let hot = if more.hovered() || open { 235 } else { 165 };
-            p.circle_filled(more_at.center(), 14.0, Color32::from_black_alpha((hot as f32 * k) as u8));
-            dots(p, more_at.center(), BONE.gamma_multiply(k));
+        }
+        // Toujours là, plus discret sans la souris : partager et couper passent par ce menu.
+        let hot = if more.hovered() || open { 235.0 } else { 165.0 };
+        p.circle_filled(more_at.center(), 14.0, Color32::from_black_alpha((hot * (0.6 + 0.4 * k)) as u8));
+        dots(p, more_at.center(), BONE.gamma_multiply(0.7 + 0.3 * k));
+        let mark = match self.shares.place(&c.path) {
+            Place::Here => "",
+            Place::Leaving => "Envoi…",
+            Place::Online => "En ligne",
+        };
+        if !mark.is_empty() {
+            let g = p.layout_no_wrap(mark.into(), medium(13.0), GOLD);
+            let b = Rect::from_min_size(pos2(img.left() + 8.0, img.bottom() - g.size().y - 13.0), g.size() + vec2(10.0, 5.0));
+            p.rect_filled(b, 3.0, Color32::from_black_alpha(185));
+            p.galley(b.min + vec2(5.0, 2.5), g, GOLD);
         }
         if resp.has_focus() {
             p.rect_stroke(img.expand(3.0), 5.0, Stroke::new(1.5, BONE), StrokeKind::Outside);
@@ -376,6 +406,10 @@ impl Ui {
                 ui.close();
             }
             ui.separator();
+            if ui.button("Couper").clicked() {
+                self.cut(c);
+                ui.close();
+            }
             let ctx = ui.ctx().clone();
             match self.shares.place(&c.path) {
                 Place::Here => {
@@ -396,10 +430,6 @@ impl Ui {
                             self.copy_link(&l);
                             ui.close();
                         }
-                        if ui.button("Couper en ligne").clicked() {
-                            self.open_link(&l);
-                            ui.close();
-                        }
                         if ui.button("Supprimer le lien").clicked() {
                             self.ask_unshare(&l);
                             ui.close();
@@ -415,10 +445,16 @@ impl Ui {
                         // Une lecture du dossier commencée avant le ferait réapparaître.
                         self.outdated = self.scanning;
                         self.next_scan = Instant::now();
+                        if self.shares.place(&c.path) == Place::Leaving {
+                            self.stop_sharing();
+                        }
                         self.say(match self.shares.of(&c.path) {
                             Some(_) => "Clip mis à la corbeille. Son lien marche encore : voir Réglages, Application.",
                             None => "Clip mis à la corbeille",
                         });
+                    }
+                    Some(false) if library::too_deep(&c.path) => {
+                        self.say("Son dossier a un nom trop long pour la corbeille : efface-le depuis l'Explorateur");
                     }
                     Some(false) => self.say("Suppression impossible : le clip est peut-être en cours de lecture"),
                     // Refusé à la question de Windows : rien à ajouter.

@@ -267,8 +267,11 @@ fn inputs(en: &IMMDeviceEnumerator) -> WResult<Vec<Input>> {
 pub struct MicMeter {
     en: IMMDeviceEnumerator,
     check_at: i64,
-    stream: Stream,
+    /// Rien si un autre programme garde ce micro pour lui, ou si Windows le refuse à rec.
+    stream: Option<Stream>,
     want: String,
+    /// Micro écouté : celui demandé, ou son remplaçant.
+    id: String,
     /// Micro par défaut de Windows.
     pub usual: String,
     pub all: Vec<Input>,
@@ -280,17 +283,23 @@ impl MicMeter {
     pub fn open(want: &str) -> WResult<Self> {
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let stream = Stream::open(&en, Want::Mic(want))?;
+            let id = device(&en, Want::Mic(want))?.1;
+            let stream = Stream::open(&en, Want::Mic(want)).ok();
             let usual = device(&en, Want::Mic("")).and_then(|d| name_of(&d.0)).unwrap_or_default();
             let count = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?.GetCount()?;
             let all = inputs(&en)?;
-            Ok(Self { en, check_at: 0, stream, want: want.into(), usual, all, count })
+            Ok(Self { en, check_at: 0, stream, want: want.into(), id, usual, all, count })
         }
     }
 
     /// Écoute bien ce qui est demandé, et non un remplaçant ou un choix d'avant.
     pub fn hears(&self, want: &str) -> bool {
-        self.want == want && (want.is_empty() || self.stream.id == want)
+        self.want == want && (want.is_empty() || self.id == want)
+    }
+
+    /// Le micro est là, mais ne se laisse pas écouter.
+    pub fn refused(&self) -> bool {
+        self.stream.is_none()
     }
 
     pub fn wants(&self, want: &str) -> bool {
@@ -303,14 +312,18 @@ impl MicMeter {
         // Quatre fois par seconde suffit : cette lecture bloque 2,4 ms, à chaque image sinon.
         let t = now();
         if t >= self.check_at {
-            self.check_at = t + 2_500_000;
+            self.check_at = t + if self.stream.is_some() { 2_500_000 } else { 20_000_000 };
             let count = unsafe { self.en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?.GetCount()? };
-            if count != self.count || device(&self.en, Want::Mic(&self.want))?.1 != self.stream.id {
+            if count != self.count || device(&self.en, Want::Mic(&self.want))?.1 != self.id {
                 return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
+            }
+            if self.stream.is_none() {
+                self.stream = Stream::open(&self.en, Want::Mic(&self.want)).ok();
             }
         }
         let mut peak = 0f32;
-        self.stream.pump(|_, _, s| peak = s.unwrap_or_default().iter().fold(peak, |m, v| v.abs().max(m)))?;
+        let Some(stream) = &self.stream else { return Ok(0.0) };
+        stream.pump(|_, _, s| peak = s.unwrap_or_default().iter().fold(peak, |m, v| v.abs().max(m)))?;
         Ok(peak)
     }
 }
@@ -556,7 +569,7 @@ mod tests {
         // Micro débranché : celui de Windows, sans se faire passer pour l'autre.
         let absent = "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}";
         let c = MicMeter::open(absent).unwrap();
-        assert!(c.stream.id == m.stream.id && !c.hears(absent) && c.wants(absent));
+        assert!(c.id == m.id && !c.hears(absent) && c.wants(absent));
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(500));
             println!("{:.5}", m.peak().unwrap());

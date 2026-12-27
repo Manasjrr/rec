@@ -18,3 +18,7 @@ Dans `assets/fonts`, sous licence SIL Open Font License 1.1, avec leur texte à 
 
 - Averia Serif Libre, de Dan Sayers
 - Barlow, de The Barlow Project Authors
+
+Dans le même dossier, sous Ubuntu Font Licence 1.0, avec son texte à côté :
+
+- Ubuntu Light, de Dalton Maag et Canonical

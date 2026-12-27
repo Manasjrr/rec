@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use windows::core::{w, Owned, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
+use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNameW};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -66,6 +66,21 @@ pub fn copy_text(s: &str) -> bool {
     }
 }
 
+/// `2026-12-27` → « 27 décembre 2026 » ; le texte tel quel si ce n'est pas une date.
+pub fn date_in_words(d: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
+        "novembre", "décembre",
+    ];
+    let mut p = d.split('-');
+    let (y, m, day) = (p.next(), p.next(), p.next());
+    let month = m.and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1)));
+    match (y, month, day.and_then(|d| d.parse::<u32>().ok())) {
+        (Some(y), Some(m), Some(day)) => format!("{day}{} {m} {y}", if day == 1 { "er" } else { "" }),
+        _ => d.to_string(),
+    }
+}
+
 /// Horloge commune à l'image et au son, en unités de 100 ns (celle de WASAPI).
 pub fn now() -> i64 {
     use std::sync::OnceLock;
@@ -82,6 +97,16 @@ pub fn now() -> i64 {
 
 pub fn free_space(dir: &Path) -> Option<u64> {
     disk_space(dir).map(|d| d.0)
+}
+
+/// Le disque refuse les fichiers de plus de 4 Go (clés USB et vieux disques en FAT32).
+pub fn small_files(dir: &Path) -> bool {
+    let (dir, mut root, mut kind) = (wide(dir), [0u16; 260], [0u16; 32]);
+    unsafe {
+        GetVolumePathNameW(PCWSTR(dir.as_ptr()), &mut root).is_ok()
+            && GetVolumeInformationW(PCWSTR(root.as_ptr()), None, None, None, None, Some(&mut kind)).is_ok()
+            && String::from_utf16_lossy(&kind).starts_with("FAT")
+    }
 }
 
 /// Mémoire vive du PC, en octets.

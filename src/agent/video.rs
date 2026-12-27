@@ -46,6 +46,19 @@ impl Drop for Timer {
     }
 }
 
+/// Priorité donnée par Windows à ce fil ; à rendre, sinon une poignée se perd à chaque reprise.
+struct Priority(HANDLE);
+impl Priority {
+    fn new() -> Option<Self> {
+        unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut 0) }.ok().map(Self)
+    }
+}
+impl Drop for Priority {
+    fn drop(&mut self) {
+        let _ = unsafe { AvRevertMmThreadCharacteristics(self.0) };
+    }
+}
+
 fn texture(
     dev: &ID3D11Device,
     w: u32,
@@ -585,6 +598,11 @@ impl Resized {
     }
 }
 
+/// Définition du bureau, tant que l'écran l'affiche : un jeu peut en imposer une autre.
+fn settled(lasting: Option<(u32, u32)>, shown: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    lasting.filter(|l| shown.is_none_or(|s| s == *l))
+}
+
 struct Grabber {
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
@@ -830,7 +848,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         .filter(|(w, h)| (*w > mon.width || *h > mon.height) && (w > h) == (mon.width > mon.height))
         .unwrap_or((mon.width, mon.height));
     let out = output_size(w, h, cfg.height, cfg.codec);
-    let mut resized = Resized { from: lasting, check_at: 0, since: None };
+    let mut resized = Resized { from: Some((w, h)), check_at: 0, since: None };
     let mut enc = Encoder::new(
         &gpu.dev,
         &mon.adapter,
@@ -855,8 +873,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         shape: None,
         shape_buf: Vec::new(),
     };
-    let mut task = 0;
-    let _ = unsafe { AvSetMmThreadCharacteristicsW(w!("Capture"), &mut task) };
+    let _priority = Priority::new();
     let timer = Timer::new()?;
     let fps = cfg.fps as i64;
     let index = |t: i64| (t - sh.t0) * fps / 10_000_000;
@@ -875,7 +892,8 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), Error> {
         frame += late.max(0);
         screens.follow(cfg, &mon.name, &mut grabber.output)?;
         let size = |(w, h)| output_size(w, h, cfg.height, cfg.codec);
-        if resized.due(now(), || win::lasting_size(&mon.name), |s| size(s) != out) {
+        let shown = src.as_ref().map(|s: &Source| if s.rot % 2 == 1 { (s.desk.h, s.desk.w) } else { (s.desk.w, s.desk.h) });
+        if resized.due(now(), || settled(win::lasting_size(&mon.name), shown), |s| size(s) != out) {
             return Err("changement de définition".into());
         }
         dirty |= grabber.grab(&gpu, &mut src, out, &nv12)?;
@@ -943,6 +961,13 @@ mod tests {
         assert!((0..8).all(|t| !due(&mut r, t, (2560, 1440))));
         assert!((8..12).all(|t| !due(&mut r, t, (1920, 1080))));
         assert!((12..20).all(|t| !due(&mut r, t, (2560, 1440))));
+        // Capture démarrée pendant un jeu en 4K, sur un bureau en 1080p : rien ne bouge pendant
+        // la partie, les clips suivent le bureau une fois le jeu fermé.
+        let mut r = Resized { from: Some((3840, 2160)), check_at: 0, since: None };
+        let mut due = |t: i64, shown| r.due(t * s, || settled(Some((1920, 1080)), Some(shown)), |x| x != (3840, 2160));
+        assert!((0..600).all(|t| !due(t, (3840, 2160))));
+        assert!((600..610).all(|t| !due(t, (1920, 1080))));
+        assert!((610..614).any(|t| due(t, (1920, 1080))));
         // Clips limités en hauteur : leur taille ne change pas, inutile de redémarrer.
         let mut r = new();
         assert!((0..60).all(|t| !r.due(t * s, || Some((3840, 2160)), |_| false)));

@@ -131,6 +131,8 @@ struct Ui {
     /// Choix de dossier en cours.
     picking: Option<Receiver<Option<PathBuf>>>,
     message: Option<(String, Instant)>,
+    /// Ce message attend que la fenêtre soit regardée pour commencer à s'effacer.
+    waits: bool,
 }
 
 fn worker(ctx: Context, jobs: Receiver<Job>, out: Sender<Done>) {
@@ -249,22 +251,12 @@ fn day_number(d: &str) -> Option<i64> {
 }
 
 fn date_label(d: &str, today: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre",
-        "novembre", "décembre",
-    ];
     match day_number(today).zip(day_number(d)).map(|(a, b)| a - b) {
         Some(0) => return "Aujourd'hui".into(),
         Some(1) => return "Hier".into(),
         _ => {}
     }
-    let mut p = d.split('-');
-    let (y, m, day) = (p.next(), p.next(), p.next());
-    let month = m.and_then(|m| m.parse::<usize>().ok()).and_then(|m| MONTHS.get(m.wrapping_sub(1)));
-    match (y, month, day.and_then(|d| d.parse::<u32>().ok())) {
-        (Some(y), Some(m), Some(day)) => format!("{day}{} {m} {y}", if day == 1 { "er" } else { "" }),
-        _ => d.to_string(),
-    }
+    win::date_in_words(d)
 }
 
 fn key_name(vk: u32) -> String {
@@ -348,7 +340,7 @@ impl Ui {
         let hello = if blind {
             Some(BLIND.into())
         } else {
-            updated.then(|| format!("rec est à jour : version {}", rec::update::VERSION))
+            updated.then(|| format!("rec est à jour : version {}. Nouveautés dans Réglages, Application", rec::update::VERSION))
         };
         let cfg = read.unwrap_or_else(|| {
             let mut c = Config::default();
@@ -394,11 +386,13 @@ impl Ui {
             ear: Ear::default(),
             picking: None,
             message: hello.map(|m| (m, Instant::now())),
+            waits: false,
         }
     }
 
     fn say(&mut self, m: impl Into<String>) {
         self.message = Some((m.into(), Instant::now()));
+        self.waits = false;
     }
 
     fn poll(&mut self, ctx: &Context) {
@@ -447,7 +441,9 @@ impl Ui {
                     }
                     self.away = clips.is_none();
                     if let Some(c) = clips {
-                        self.loaded = true;
+                        if std::mem::replace(&mut self.loaded, true) {
+                            self.announce(&c);
+                        }
                         self.receive(c);
                     }
                 }
@@ -471,6 +467,14 @@ impl Ui {
             }
         }
         ctx.request_repaint_after(Duration::from_secs(1));
+    }
+
+    /// Un clip vient d'arriver : le dire, même depuis les réglages ou la vue d'un autre jeu.
+    fn announce(&mut self, new: &[Clip]) {
+        let fresh = |c: &&Clip| c.modified.elapsed().is_ok_and(|t| t < Duration::from_secs(10));
+        let Some(c) = new.iter().filter(fresh).find(|c| self.clips.iter().all(|o| o.path != c.path)) else { return };
+        let long = c.duration.map_or(String::new(), |d| format!(" : {}", duration_long(d.round() as u32)));
+        self.say(format!("Clip sauvegardé dans {}{long}", c.game));
     }
 
     /// Nouvelle liste de clips.
@@ -577,12 +581,12 @@ impl Ui {
         let inner = Rect::from_min_max(r.min + vec2(26.0, 0.0), r.max - vec2(30.0, 0.0));
         let layout = |l| UiBuilder::new().max_rect(inner).layout(l);
 
-        if self.tab == Tab::Settings && self.draft != self.saved {
+        if self.draft != self.saved {
             let restart = !self.draft.same_capture(&self.saved);
             let t = match (restart, self.status.is_some_and(|s| s.film_s.is_some())) {
-                (true, true) => "En appliquant, l'enregistrement s'arrête et la mémoire repart de zéro.",
-                (true, false) => "En appliquant, la mémoire repart de zéro.",
-                _ => "Des changements attendent.",
+                (true, true) => "En appliquant, l'enregistrement s'arrête et les minutes déjà gardées sont perdues.",
+                (true, false) => "En appliquant, les minutes déjà gardées sont perdues.",
+                _ => "Tes nouveaux réglages ne sont pas encore appliqués.",
             };
             // Un refus se lit ici aussi, avant le rappel.
             let (t, col) = match &self.message {
@@ -608,10 +612,11 @@ impl Ui {
         let film = self.status.and_then(|s| s.film_s);
         let stuck = self.stuck.is_some_and(|t| t.elapsed() > Duration::from_secs(10));
         let head = match self.status {
-            None => "À l'arrêt".into(),
+            None if self.stopped() => "Clips désactivés".into(),
+            None => "Démarre…".into(),
             _ if film.is_some() => format!("Enregistre  {}", duration_text(film.unwrap_or(0) as f64)),
-            Some(_) if paused => "En pause".into(),
-            Some(_) if live => "Prêt".into(),
+            Some(_) if paused => "Clips en pause".into(),
+            Some(_) if live => "Clips activés".into(),
             Some(_) if stuck => "En panne".into(),
             Some(_) => "Démarre…".into(),
         };
@@ -631,18 +636,10 @@ impl Ui {
                     }
                 }
             })
-            .on_hover_text(if stopped { "Démarrer" } else if paused { "Reprendre" } else { "Mettre en pause" })
+            .on_hover_text(if stopped { "Activer les clips" } else if paused { "Reprendre les clips" } else { "Mettre les clips en pause" })
             .clicked()
             {
-                if stopped {
-                    let exe = std::env::current_exe().unwrap_or_default();
-                    if std::process::Command::new(exe).arg("--agent").spawn().is_err() {
-                        self.say("Windows refuse de lancer rec.exe");
-                    }
-                } else {
-                    ipc::send(ipc::TOGGLE_PAUSE);
-                }
-                self.next_poll = Instant::now() + Duration::from_millis(150);
+                self.wake();
             }
             // Sous l'état, ce que devient la voix ; un clic mène au réglage.
             let (r, resp) = ui.allocate_exact_size(vec2(140.0, 44.0), if live { Sense::click() } else { Sense::hover() });
@@ -667,17 +664,28 @@ impl Ui {
 
         let mut right = inner.right();
         ui.scope_builder(layout(Layout::right_to_left(Align::Center)), |ui| {
+            // rec à l'arrêt ou en pause : le bouton doré le remet en marche.
+            let asleep = if self.stopped() { "Activer les clips" } else if paused && film.is_none() { "Reprendre les clips" } else { "" };
+            if !asleep.is_empty() {
+                let b = button(ui, asleep, Kind::Gold, true);
+                right = b.rect.left();
+                if b.clicked() {
+                    self.wake();
+                }
+                return;
+            }
             let keys = self.active_keys(Action::Save);
             let b = action(ui, "Sauvegarder un clip", &keys, Kind::Gold, live);
             right = b.rect.left();
-            if b.clicked() {
+            if b.on_hover_text(format!("Fait un clip des {}.", last_words(self.saved.duration_s))).clicked() {
                 ipc::send(ipc::SAVE);
+                self.say("Sauvegarde du clip…");
                 self.next_scan = Instant::now() + Duration::from_millis(900);
             }
         });
         let left_of = Rect::from_min_max(inner.min, pos2(right - 12.0, inner.max.y));
         ui.scope_builder(UiBuilder::new().max_rect(left_of).layout(Layout::right_to_left(Align::Center)), |ui| {
-            let (t, kind) = if film.is_some() { ("Arrêter l'enregistrement", Kind::Ember) } else { ("Enregistrer l'écran", Kind::Quiet) };
+            let (t, kind) = if film.is_some() { ("Arrêter l'enregistrement", Kind::Ember) } else { ("Démarrer un enregistrement", Kind::Quiet) };
             let keys = self.active_keys(Action::Film);
             let b = action(ui, t, &keys, kind, self.status.is_some());
             right = b.rect.left();
@@ -699,6 +707,12 @@ impl Ui {
         }
         let track = Rect::from_min_max(pos2(a, r.top() + 14.0), pos2(b, r.top() + 44.0));
         let held = self.status.map_or(0, |s| s.buffered_s).min(self.saved.duration_s);
+        // Le raccourci principal ne marche pas : un clic mène où le changer.
+        let taken = live && self.message.is_none() && self.shares.progress().is_none() && self.refused(Action::Save);
+        if taken && ui.interact(track.with_max_y(r.bottom()), Id::unique("raccourci pris"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+            self.tab = Tab::Settings;
+            self.page = settings::KEYS;
+        }
         let p = ui.painter();
         if let Some((m, _)) = &self.message {
             // Trop long pour une ligne : il prend la place du fil plutôt que d'être coupé.
@@ -719,18 +733,38 @@ impl Ui {
             Some((m, _)) => (m.clone(), GOLD),
             None if sending.is_some() => (sending.unwrap_or_default(), GOLD),
             // Fenêtre étroite : l'essentiel, sans couper la phrase.
-            None if live && track.width() < 265.0 => (format!("{} {place}", duration_long(held)), SOFT),
-            None if live && held >= self.saved.duration_s => (format!("Les {} sont {place}", last_words(self.saved.duration_s)), BONE),
+            None if taken && track.width() < 380.0 => ("Raccourci déjà pris".into(), EMBER),
+            None if taken => (format!("{} est pris par un autre logiciel. Clique ici.", hotkey_text(self.saved.hotkey)), EMBER),
+            None if live && track.width() < 310.0 => (format!("{} {place}", duration_long(held)), SOFT),
+            None if live && held >= self.saved.duration_s => (format!("Tu peux sauvegarder les {}", last_words(self.saved.duration_s)), BONE),
             None if live => (format!("{} {place} sur {}", duration_long(held), duration_long(self.saved.duration_s)), SOFT),
-            None if paused && track.width() < 265.0 => ("Rien ne s'enregistre".into(), SOFT),
-            None if paused => ("Rien ne s'enregistre pendant la pause".into(), SOFT),
+            None if paused && film.is_some() => ("L'enregistrement continue".into(), SOFT),
+            None if paused && track.width() < 265.0 => ("Rien n'est gardé".into(), SOFT),
+            None if paused => ("Rien n'est gardé pendant la pause".into(), SOFT),
             None if stuck && track.width() < 265.0 => ("Capture impossible".into(), EMBER),
             None if stuck => ("Capture impossible, rec réessaie".into(), EMBER),
-            None if self.status.is_none() && track.width() < 265.0 => ("rec est arrêté".into(), SOFT),
-            None if self.status.is_none() => ("Appuie sur lecture pour démarrer rec".into(), SOFT),
+            None if self.stopped() => ("Rien n'est gardé pour l'instant".into(), SOFT),
             None => (String::new(), SOFT),
         };
         line(p, pos2(track.center().x, r.bottom() - 25.0), Align2::CENTER_CENTER, &t, text(14.5), col, track.width());
+    }
+
+    /// L'agent ne tourne pas. Au premier lancement, la fenêtre peut s'ouvrir juste avant lui.
+    fn stopped(&self) -> bool {
+        self.status.is_none() && self.answered.elapsed() > Duration::from_secs(2)
+    }
+
+    /// Lance rec s'il est arrêté, sinon le met en pause ou le reprend.
+    fn wake(&mut self) {
+        if self.status.is_none() {
+            let exe = std::env::current_exe().unwrap_or_default();
+            if std::process::Command::new(exe).arg("--agent").spawn().is_err() {
+                self.say("Windows refuse de lancer rec.exe");
+            }
+        } else {
+            ipc::send(ipc::TOGGLE_PAUSE);
+        }
+        self.next_poll = Instant::now() + Duration::from_millis(150);
     }
 
     fn refused(&self, a: Action) -> bool {
@@ -920,6 +954,12 @@ impl eframe::App for Ui {
         }
         self.poll(&ctx);
         self.capture_hotkey(&ctx);
+        if self.waits {
+            self.waits = !ctx.input(|i| i.focused);
+            if let Some(m) = &mut self.message {
+                m.1 = Instant::now();
+            }
+        }
         if self.message.as_ref().is_some_and(|m| m.1.elapsed() > Duration::from_secs(4)) {
             self.message = None;
         }
@@ -943,6 +983,7 @@ impl eframe::App for Ui {
         // Après l'image, qui passe dessous.
         ui.scope_builder(UiBuilder::new().max_rect(head), |ui| self.header(ui));
         self.share_dialogs(&ctx);
+        self.news.panel(&ctx);
         if !ctx.input(|i| i.viewport().maximized.unwrap_or(false)) {
             ui.painter().rect_stroke(ctx.content_rect(), 0.0, Stroke::new(1.0, veil(40)), StrokeKind::Inside);
         }
@@ -987,8 +1028,15 @@ pub fn run() -> eframe::Result {
     if LEAVING.load(Relaxed) {
         // Un antivirus peut retenir plusieurs secondes un programme tout neuf : autant que ce
         // soit sans fenêtre figée à l'écran.
-        if let Err(e) = std::process::Command::new(rec::update::program()).args([agent::UI, upgrade::DONE]).spawn() {
+        let open = |args: &[&str]| std::process::Command::new(rec::update::program()).args(args).spawn();
+        if let Err(e) = open(&[agent::UI, upgrade::DONE]) {
             win::log(format!("nouvelle fenêtre : {e}"));
+            if rec::update::restore() {
+                if ipc::agent().is_none() {
+                    let _ = open(&["--agent"]);
+                }
+                let _ = open(&[agent::UI]);
+            }
         }
     }
     r

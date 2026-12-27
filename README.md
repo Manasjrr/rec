@@ -40,7 +40,7 @@ la place de ceux de Windows.
 | | rec | ShadowPlay | Medal |
 |---|---|---|---|
 | Mémoire vive | **50 à 60 Mo** | 245 Mo | [100 à 400 Mo](https://medal.tv/features) |
-| Taille | **6,7 Mo** | 611 Mo | 131 Mo |
+| Taille | **6,4 Mo** | 611 Mo | 131 Mo |
 | Clip le plus long | **1 h** | [20 min](https://www.digitaltrends.com/computing/use-nvidia-shadowplay-for-recording-gameplay/) | [10 min](https://medal.tv/features) |
 | Où attendent tes minutes | disque ou mémoire vive | [disque](https://nlog.us/articles/is-nvidia-instant-replay-wearing-out-your-ssd) | [disque ou mémoire vive](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) |
 | Images perdues en jeu | 1 à 2 % | [1 à 3 %](https://gamerhardware.org/how-to-record-gameplay-pc/) | [4 à 8 %](https://gamerhardware.org/how-to-record-gameplay-pc/) |
@@ -54,11 +54,13 @@ Comment c'est mesuré : [docs/ANALYSE.md](docs/ANALYSE.md#7-comparatif-du-readme
 
 ## Ce que rec sait faire
 
-- **Un clip des dernières minutes**, de 10 s à 1 h, avec le son du PC et ton micro
+- **Un clip des dernières minutes**, de 10 s à 1 h, avec le son du PC et ta voix
+  (elle se coupe dans Réglages › Son)
 - **L'enregistrement d'une partie entière** : Ctrl + F9 pour commencer, puis pour arrêter. Si rec
   plante, il est récupéré au lancement
-- **Le partage par un lien** : ton clip se regarde dans le navigateur ou dans Discord, et chacun peut en
-  couper le bon moment, sans perte de qualité
+- **Le partage par un lien** : ton clip se regarde dans le navigateur ou dans Discord
+- **Le montage dans le navigateur** : garde le bon moment, à l'image près et sans perte de qualité, avec
+  ou sans le son
 - **Des raccourcis au choix**, au clavier ou à la souris, même en jeu
 - **Des clips rangés tout seuls**, par jeu puis par date
 - **La qualité que tu veux** : définition, images par seconde, débit, H.264, HEVC ou AV1

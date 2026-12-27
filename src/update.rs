@@ -7,15 +7,17 @@ use serde::Deserialize;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE};
+use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Page des versions, pour une installation à la main.
 pub const PAGE: &str = "https://github.com/Manasjrr/rec/releases/latest";
-const API: &str = "https://api.github.com/repos/Manasjrr/rec/releases/latest";
+const API: &str = "https://api.github.com/repos/Manasjrr/rec/releases";
 const FILES: &str = "https://github.com/Manasjrr/rec/releases/download/";
 const NAMES: [&str; 1] = ["rec.exe"];
 /// La fenêtre, à part jusqu'à la version 0.2.2.
@@ -27,7 +29,7 @@ const BIGGEST: u64 = 64 << 20;
 fn source() -> (String, String) {
     #[cfg(debug_assertions)]
     if let Ok(u) = std::env::var("REC_MAJ") {
-        return (format!("{u}/latest"), format!("{u}/"));
+        return (u.clone(), format!("{u}/"));
     }
     (API.into(), FILES.into())
 }
@@ -37,7 +39,20 @@ struct Answer {
     tag_name: String,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
     assets: Vec<Asset>,
+}
+
+impl Answer {
+    fn version(self) -> Version {
+        let date = self.published_at.as_deref().and_then(|d| d.get(..10)).map(win::date_in_words).unwrap_or_default();
+        Version { version: self.tag_name.trim_start_matches('v').into(), date, changes: changes(&self.body.unwrap_or_default()) }
+    }
 }
 
 #[derive(Deserialize)]
@@ -52,7 +67,8 @@ struct Asset {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
     pub version: String,
-    pub notes: String,
+    /// Ce qu'elle apporte, et celles sautées depuis la version en place ; la plus récente d'abord.
+    pub news: Vec<Version>,
     files: Vec<Remote>,
 }
 
@@ -64,8 +80,75 @@ struct Remote {
     sha256: String,
 }
 
-/// Nouveautés de cette version-ci.
-pub const NOTES: &str = include_str!("../docs/NOUVEAUTES.md");
+/// Une version et ses nouveautés, comme les affiche la fenêtre.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Version {
+    pub version: String,
+    /// En toutes lettres ; vide si elle n'est pas connue.
+    pub date: String,
+    pub changes: Vec<Vec<String>>,
+}
+
+impl Version {
+    /// Sortie après celle-ci. Un numéro illisible ne l'est jamais.
+    pub fn after(&self, other: &str) -> bool {
+        numbers(&self.version) > numbers(other).or(Some([u32::MAX; 3]))
+    }
+}
+
+/// Toutes les versions jusqu'à celle-ci, la plus récente d'abord.
+pub fn history() -> Vec<Version> {
+    let all = include_str!("../docs/VERSIONS.md");
+    let one = |s: &str| {
+        let (head, notes) = s.split_once('\n')?;
+        let (version, date) = head.trim().split_once(", ")?;
+        Some(Version { version: version.into(), date: date.into(), changes: changes(notes) })
+    };
+    all.split("\n## ").skip(1).filter_map(one).collect()
+}
+
+fn seen_path() -> PathBuf {
+    crate::config::home().join("version-vue.txt")
+}
+
+/// Version dont les nouveautés ont déjà été vues, si rec a été mis à jour depuis. À demander avant
+/// `clean`, qui efface l'ancien programme : jusqu'à la 0.5.1, lui seul dit d'où l'on vient.
+pub fn updated_from() -> Option<String> {
+    let kept = std::fs::read_to_string(seen_path()).ok().map(|s| s.trim().to_string());
+    let from = kept.filter(|v| numbers(v).is_some()).or_else(|| version_of(&folder().join(format!("{}.ancien", NAMES[0]))));
+    let older = from.filter(|v| numbers(v) < numbers(VERSION));
+    // Noté tout de suite : l'ancien programme va s'effacer, et la fenêtre peut se fermer sans être lue.
+    note_seen(older.as_deref().unwrap_or(VERSION));
+    older
+}
+
+/// Les nouveautés de cette version ont été vues.
+pub fn seen() {
+    note_seen(VERSION);
+}
+
+fn note_seen(version: &str) {
+    if !std::fs::read_to_string(seen_path()).is_ok_and(|s| s.trim() == version) {
+        let _ = std::fs::write(seen_path(), version);
+    }
+}
+
+/// Numéro inscrit dans un programme.
+fn version_of(exe: &Path) -> Option<String> {
+    let name = win::wide(exe);
+    let name = PCWSTR(name.as_ptr());
+    unsafe {
+        let mut d = vec![0u8; GetFileVersionInfoSizeW(name, None) as usize];
+        GetFileVersionInfoW(name, None, d.len() as u32, d.as_mut_ptr() as _).ok()?;
+        let (mut p, mut n) = (std::ptr::null_mut(), 0);
+        let found = VerQueryValueW(d.as_ptr() as _, w!("\\"), &mut p, &mut n).as_bool();
+        if !found || (n as usize) < size_of::<VS_FIXEDFILEINFO>() {
+            return None;
+        }
+        let i = (p as *const VS_FIXEDFILEINFO).read_unaligned();
+        Some(format!("{}.{}.{}", i.dwFileVersionMS >> 16, i.dwFileVersionMS & 0xFFFF, i.dwFileVersionLS >> 16))
+    }
+}
 
 /// Les nouveautés d'une version, une par ligne : la liste qui ouvre ses notes. Dans chacune, les
 /// morceaux d'indice impair étaient en gras.
@@ -109,7 +192,17 @@ fn parse(json: &[u8], current: &str, files: &str) -> Result<Option<Release>, Str
         sane.then(|| Remote { name, url: f.browser_download_url.clone(), size: f.size, sha256 })
     };
     let files = NAMES.map(find).into_iter().collect::<Option<Vec<_>>>().ok_or("cette version est incomplète")?;
-    Ok(Some(Release { version: a.tag_name.trim_start_matches('v').into(), notes: a.body.unwrap_or_default(), files }))
+    let new = a.version();
+    Ok(Some(Release { version: new.version.clone(), news: vec![new], files }))
+}
+
+/// Les versions sorties entre `current` et `last`, comprise.
+fn between(json: &[u8], current: &str, last: &str) -> Vec<Version> {
+    let all: Vec<Answer> = serde_json::from_slice(json).unwrap_or_default();
+    let new = |a: &Answer| !a.draft && !a.prerelease && numbers(&a.tag_name).is_some_and(|n| Some(n) > numbers(current) && Some(n) <= numbers(last));
+    let mut all: Vec<_> = all.into_iter().filter(new).map(Answer::version).collect();
+    all.sort_by_key(|v| std::cmp::Reverse(numbers(&v.version)));
+    all
 }
 
 fn offline(e: Fail) -> String {
@@ -155,10 +248,18 @@ fn sha256(d: &[u8]) -> String {
 /// Version plus récente, s'il y en a une.
 pub fn check() -> Result<Option<Release>, String> {
     let (api, files) = source();
-    match get(&api, 1 << 20, |_| {})? {
-        Some(json) => parse(&json, VERSION, &files).inspect_err(|e| log(format!("mise à jour : {e}"))),
-        None => Ok(None),
+    let Some(json) = get(&format!("{api}/latest"), 1 << 20, |_| {})? else { return Ok(None) };
+    let mut r = parse(&json, VERSION, &files).inspect_err(|e| log(format!("mise à jour : {e}")))?;
+    if let Some(r) = &mut r {
+        // Les notes des versions sautées. Sans elles, celles de la dernière suffisent.
+        if let Ok(Some(json)) = get(&format!("{api}?per_page=50"), 2 << 20, |_| {}) {
+            let all = between(&json, VERSION, &r.version);
+            if all.first().is_some_and(|v| v.version == r.version) {
+                r.news = all;
+            }
+        }
     }
+    Ok(r)
 }
 
 fn folder() -> PathBuf {
@@ -225,6 +326,20 @@ pub fn repair() {
     repair_in(&folder());
 }
 
+/// La nouvelle version ne se lance pas, un antivirus la retient par exemple : l'ancienne revient.
+pub fn restore() -> bool {
+    restore_in(&folder())
+}
+
+fn restore_in(dir: &Path) -> bool {
+    NAMES.iter().all(|n| {
+        let old = dir.join(format!("{n}.ancien"));
+        let back = old.exists() && rename(old, dir.join(n)).is_ok();
+        log(format!("nouvelle version impossible à lancer, ancienne {}", if back { "remise en place" } else { "introuvable" }));
+        back
+    })
+}
+
 fn repair_in(dir: &Path) {
     for n in NAMES {
         let (exe, old) = (dir.join(n), dir.join(format!("{n}.ancien")));
@@ -284,10 +399,14 @@ pub fn install() -> Result<(), String> {
             }
         }
     }
-    let r = swap(&folder()).map_err(refused);
+    let mut r = swap(&folder()).map_err(refused);
     if running.is_some() {
         // Relancé même après un échec : c'est alors l'ancien, toujours en place.
-        let _ = std::process::Command::new(program()).arg("--agent").spawn();
+        let start = || std::process::Command::new(program()).arg("--agent").spawn();
+        if start().is_err() && r.is_ok() && restore() {
+            let _ = start();
+            r = Err("Windows ou ton antivirus bloque la nouvelle version. L'ancienne est remise en place.".into());
+        }
         if paused {
             pause_again();
         }
@@ -372,9 +491,28 @@ mod tests {
         let n = changes("Bonjour\n\n- **Un lien** : voir [la page](https://x.y/z) et `ça`.\r\n- Deux\n\n**Installer :** non\n- pas ça");
         assert_eq!(n, [vec!["".to_string(), "Un lien".into(), " : voir la page et ça.".into()], vec!["Deux".into()]]);
         assert!(changes("rien").is_empty() && changes("- [a](b").len() == 1);
-        // Les notes de cette version se lisent dans la fenêtre.
-        let mine = changes(NOTES);
-        assert!(mine.len() >= 2 && mine.iter().flatten().all(|s| !s.contains(['*', '[', '`'])), "{mine:?}");
+    }
+
+    #[test]
+    fn historique_complet() {
+        let h = history();
+        assert_eq!(h[0].version, VERSION, "docs/VERSIONS.md commence par une autre version");
+        assert!(h.len() >= 11 && h.windows(2).all(|w| w[0].after(&w[1].version)));
+        assert!(h.iter().all(|v| !v.changes.is_empty() && v.date.ends_with(char::is_numeric)));
+        assert!(h.iter().flat_map(|v| v.changes.iter().flatten()).all(|s| !s.contains(['*', '[', '`'])));
+        assert!(!h[0].after("illisible"));
+        // La page GitHub parle de la même version.
+        assert!(!changes(include_str!("../docs/NOUVEAUTES.md")).is_empty());
+    }
+
+    #[test]
+    fn versions_sautees() {
+        let r = |v: &str, more: &str| format!(r#"{{"tag_name":"{v}","published_at":"2027-02-01T10:00:00Z","body":"- **{v}** neuf","assets":[]{more}}}"#);
+        let all = [r("v0.8.0", ""), r("v0.6.1", ""), r("v0.7.0", ""), r("v0.7.1", r#","draft":true"#), r("v0.6.0", ""), r("v0.9.0", ""), r("essai", "")];
+        let v = between(format!("[{}]", all.join(",")).as_bytes(), "0.6.0", "0.8.0");
+        assert_eq!(v.iter().map(|v| v.version.as_str()).collect::<Vec<_>>(), ["0.8.0", "0.7.0", "0.6.1"]);
+        assert_eq!(v[0].date, "1er février 2027");
+        assert!(between(b"{}", "0.6.0", "0.8.0").is_empty());
     }
 
     #[test]
@@ -399,6 +537,16 @@ mod tests {
         std::fs::remove_file(d.join("rec.exe")).unwrap();
         repair_in(&d);
         assert_eq!(read("rec.exe"), "vieux");
+        // Nouveau programme bloqué, puis effacé par un antivirus : l'ancien revient les deux fois.
+        assert!(!restore_in(&d));
+        for gone in [false, true] {
+            put("rec.exe.nouveau", "neuf");
+            swap(&d).unwrap();
+            if gone {
+                std::fs::remove_file(d.join("rec.exe")).unwrap();
+            }
+            assert!(restore_in(&d) && read("rec.exe") == "vieux" && !d.join("rec.exe.ancien").exists());
+        }
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

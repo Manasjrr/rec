@@ -12,7 +12,7 @@ use crate::win::{self, now};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::os::windows::fs::FileExt;
+use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,8 @@ use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_D
 const KEEP_FREE: u64 = 1 << 30;
 /// Au-delà, les positions du son ne tiendraient plus sur 32 bits : un autre film prend la suite.
 const LONGEST: i64 = 24 * 3600;
+/// Sur un disque limité à 4 Go par fichier, un autre film prend la suite avant.
+const FAT_MOST: u64 = 3_900_000_000;
 const PREFIX: &str = "rec-film-";
 const KEY: u32 = 1 << 31;
 /// Dans le journal, annonce le nom du jeu au lieu d'un groupe de paquets.
@@ -121,6 +123,11 @@ struct Files {
     index: Index,
 }
 
+/// Fichier que les autres programmes peuvent lire, mais ni effacer ni déplacer tant qu'il s'écrit.
+fn guarded(path: &Path) -> io::Result<File> {
+    File::options().write(true).create_new(true).share_mode(1).open(path)
+}
+
 fn journal(tmp: &Path) -> PathBuf {
     tmp.with_extension("idx")
 }
@@ -133,10 +140,10 @@ impl Files {
         let head = Head { width, height, codec, fps, tracks, created, game, date: t.date(), clock: t.clock("-") };
         std::fs::create_dir_all(root)?;
         let tmp = root.join(format!("{PREFIX}{}_{}-{}.tmp", head.date, head.clock, now()));
-        let mut data = BufWriter::with_capacity(1 << 20, File::create_new(&tmp)?);
+        let mut data = BufWriter::with_capacity(1 << 20, guarded(&tmp)?);
         data.write_all(&mp4::open_header())?;
         let start = || -> io::Result<BufWriter<File>> {
-            let mut log = BufWriter::new(File::create_new(journal(&tmp))?);
+            let mut log = BufWriter::new(guarded(&journal(&tmp))?);
             log.write_all(&serde_json::to_vec(&head)?)?;
             log.write_all(b"\n")?;
             log.flush()?;
@@ -429,6 +436,7 @@ fn run(sh: &Shared, since: i64, stop: &AtomicI64, game: &Mutex<String>, root: &P
 fn follow(sh: &Shared, from: Meta, stop: &AtomicI64, game: &Mutex<String>, root: &Path, out: &mut Files) -> io::Result<End> {
     let fps = sh.fps as i64;
     let mut video = Cursor { at: from.end() - from.len as u64, zero: None };
+    let most = if win::small_files(root) { FAT_MOST } else { u64::MAX };
     let mut audio: Vec<Cursor> = sh.audio.iter().map(|_| Cursor { at: 0, zero: None }).collect();
     for n in 1u32.. {
         let (asked, dead) = (stop.load(Relaxed) != 0, sh.stop.load(Relaxed));
@@ -457,7 +465,9 @@ fn follow(sh: &Shared, from: Meta, stop: &AtomicI64, game: &Mutex<String>, root:
         out.flush()?;
         let full = n % 8 == 0 && win::free_space(root).is_some_and(|f| f < KEEP_FREE);
         let long = out.index.packets[0].last().is_some_and(|p| p.0 as i64 >= LONGEST * fps);
-        if asked || dead || full || long {
+        // Il faut encore la place de l'index à la fin.
+        let heavy = out.index.end >= most;
+        if asked || dead || full || long || heavy {
             return Ok(if asked { End::Asked } else if full { End::DiskFull } else { End::Capture });
         }
         std::thread::park_timeout(Duration::from_millis(500));
@@ -468,6 +478,18 @@ fn follow(sh: &Shared, from: Meta, stop: &AtomicI64, game: &Mutex<String>, root:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn film_en_cours_protege() {
+        let p = dir("garde");
+        let mut f = guarded(&p).unwrap();
+        assert!(std::fs::remove_file(&p).is_err() && std::fs::rename(&p, p.with_extension("x")).is_err());
+        f.write_all(b"x").unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        drop(f);
+        std::fs::remove_file(&p).unwrap();
+        assert!(!win::small_files(&std::env::temp_dir()));
+    }
 
     fn dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("rec-film-{}-{name}", std::process::id()))

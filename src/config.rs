@@ -112,7 +112,7 @@ impl Default for Config {
             monitor: String::new(),
             cursor: true,
             desktop_audio: true,
-            mic: Mic::Off,
+            mic: Mic::Mixed,
             mic_id: String::new(),
             mic_name: String::new(),
             hotkey: Hotkey { mods: 0x0002, vk: 0x77 }, // Ctrl+F8
@@ -293,7 +293,7 @@ mod tests {
     fn micro_choisi() {
         let a = Config { mic: Mic::Mixed, ..Config::default() };
         assert!(!a.same_capture(&Config { mic_id: "x".into(), ..a.clone() }));
-        let a = Config::default();
+        let a = Config { mic: Mic::Off, ..Config::default() };
         assert!(a.same_capture(&Config { mic_id: "x".into(), ..a.clone() }));
     }
 
@@ -303,6 +303,15 @@ mod tests {
         let read = |t: &str| serde_json::from_str::<Config>(t).unwrap().buffer;
         assert!(read(r#"{"duration_s":120}"#) == Buffer::Disk);
         assert!(read(r#"{"buffer":"Memory"}"#) == Buffer::Memory);
+    }
+
+    /// Une première installation garde la voix et démarre avec Windows ; un choix fait est gardé.
+    #[test]
+    fn voix_et_demarrage_par_defaut() {
+        let c = Config::default();
+        assert!(c.mic == Mic::Mixed && c.autostart);
+        let c: Config = serde_json::from_str(r#"{"mic":"Off","autostart":false}"#).unwrap();
+        assert!(c.mic == Mic::Off && !c.autostart);
     }
 
     /// Une partie très animée, au débit maximal d'un bout à l'autre, garde toute la durée.

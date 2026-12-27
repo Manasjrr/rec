@@ -2,7 +2,7 @@
 use super::look::*;
 use super::settings::{head, note};
 use super::*;
-use rec::update::{self, Release};
+use rec::update::{self, Release, Version};
 
 /// Option donnée à la nouvelle fenêtre, qui attend la fermeture de l'ancienne.
 pub const DONE: &str = "--maj";
@@ -21,15 +21,20 @@ pub struct News {
     state: State,
     /// Recherche faite sans qu'on l'ait demandée : un échec ne se signale pas.
     quiet: bool,
+    /// Version d'où l'on vient, tant que ses nouveautés n'ont pas été lues.
+    from: Option<String>,
+    /// Historique ouvert, et la dernière version que la personne connaissait déjà.
+    open: Option<String>,
     inbox: Receiver<State>,
     outbox: Sender<State>,
 }
 
 impl News {
     pub fn new(ctx: &Context, look: bool) -> Self {
+        let from = update::updated_from();
         std::thread::spawn(update::clean);
         let (outbox, inbox) = channel();
-        let mut me = Self { state: State::Idle, quiet: true, inbox, outbox };
+        let mut me = Self { state: State::Idle, quiet: true, from, open: None, inbox, outbox };
         if look {
             me.check(ctx);
         }
@@ -85,8 +90,62 @@ impl News {
         matches!(self.state, State::Loading(100..))
     }
 
+    /// Téléchargement ou installation : la fenêtre va se fermer toute seule.
+    pub fn working(&self) -> bool {
+        matches!(self.state, State::Loading(_) | State::Installed)
+    }
+
     pub fn installed(&self) -> bool {
         matches!(self.state, State::Installed)
+    }
+
+    /// Ouvre l'historique, sur ce qui a changé depuis la dernière fois.
+    pub fn read(&mut self) {
+        update::seen();
+        self.open = Some(match (&self.state, self.from.take()) {
+            (_, Some(v)) => v,
+            (State::Found(_), _) => update::VERSION.into(),
+            _ => String::new(),
+        });
+    }
+
+    /// Toutes les versions, la plus récente en haut.
+    pub fn panel(&mut self, ctx: &Context) {
+        let Some(known) = &self.open else { return };
+        let mut all = update::history();
+        if let State::Found(r) = &self.state {
+            all.splice(0..0, r.news.iter().cloned());
+        }
+        let new = if known.is_empty() { 0 } else { all.iter().filter(|v| v.after(known)).count() };
+        let frame = Frame::NONE.fill(RAISED).stroke(Stroke::new(1.0, veil(34))).corner_radius(8.0).inner_margin(Margin::same(24));
+        let m = Modal::new(Id::unique("versions")).frame(frame).backdrop_color(Color32::from_black_alpha(170)).show(ctx, |ui| {
+            ui.set_width(560.0);
+            ui.label(RichText::new(if new > 0 { format!("Nouveau depuis la {known}") } else { "Toutes les versions".into() }).font(title(24.0)));
+            ui.add_space(4.0);
+            ScrollArea::vertical().max_height(ctx.content_rect().height() - 240.0).show(ui, |ui| {
+                ui.set_width(534.0);
+                for (i, v) in all.iter().enumerate() {
+                    if i > 0 && i == new {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new("Avant").font(title(21.0)));
+                    }
+                    notes(ui, v);
+                }
+                ui.add_space(4.0);
+            });
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let shut = button(ui, "Fermer", Kind::Gold, true).clicked();
+                if button(ui, "Ouvrir sur GitHub", Kind::Quiet, true).clicked() {
+                    library::open(Path::new(update::PAGE));
+                }
+                shut
+            })
+            .inner
+        });
+        if m.inner || m.should_close() {
+            self.open = None;
+        }
     }
 
     /// Une version attend, et l'installation n'a pas commencé.
@@ -95,15 +154,15 @@ impl News {
     }
 }
 
-/// Les nouveautés d'une version, le début de chacune en clair.
-fn whats_new(ui: &mut egui::Ui, name: &str, notes: &str) {
-    let list = update::changes(notes);
-    if list.is_empty() {
-        return;
-    }
-    ui.add_space(10.0);
-    ui.label(RichText::new(name).font(medium(16.5)));
-    for parts in list {
+/// Une version et ses nouveautés, le début de chacune en clair.
+fn notes(ui: &mut egui::Ui, v: &Version) {
+    ui.add_space(12.0);
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&v.version).font(medium(16.5)));
+        let mine = if v.version == update::VERSION { ", ta version" } else { "" };
+        ui.label(RichText::new(format!("{}{mine}", v.date)).font(text(14.5)).color(SOFT));
+    });
+    for parts in &v.changes {
         let mut j = text::LayoutJob::default();
         for (i, s) in parts.iter().enumerate() {
             let (font, color) = if i % 2 == 1 { (medium(15.0), BONE) } else { (text(15.0), SOFT) };
@@ -125,7 +184,7 @@ impl Ui {
         let busy = match &self.news.state {
             State::Found(r) => {
                 note(ui, format!("La version {} est disponible. {mine}.", r.version), GOLD);
-                note(ui, "Tes clips et tes réglages ne bougent pas. Les minutes en mémoire repartent de zéro.", SOFT);
+                note(ui, "Tes clips et tes réglages ne bougent pas. Les minutes déjà gardées sont perdues.", SOFT);
                 false
             }
             State::Loading(p) if *p < 100 => {
@@ -168,6 +227,8 @@ impl Ui {
                         self.say("Applique ou annule d'abord tes changements");
                     } else if self.status.is_some_and(|s| s.film_s.is_some()) {
                         self.say("Arrête d'abord l'enregistrement en cours");
+                    } else if self.shares.progress().is_some() {
+                        self.say("Un clip se met en ligne, attends qu'il ait fini");
                     } else {
                         self.news.install(&ctx, r);
                     }
@@ -176,14 +237,16 @@ impl Ui {
                 self.news.quiet = false;
                 self.news.check(&ctx);
             }
-            if button(ui, "Voir les versions", Kind::Quiet, true).clicked() {
-                library::open(Path::new(update::PAGE));
+            // Doré tant que les nouveautés n'ont pas été lues ; une seule couleur vive à la fois.
+            let (words, kind) = match self.news.state {
+                State::Found(_) => ("Ce qui va changer", Kind::Quiet),
+                _ if self.news.from.is_some() => ("Ce qui a changé", Kind::Gold),
+                _ => ("Ce qui a changé", Kind::Quiet),
+            };
+            if button(ui, words, kind, true).clicked() {
+                self.news.read();
             }
         });
-        match &self.news.state {
-            State::Found(r) => whats_new(ui, &format!("Ce qui change dans la {}", r.version), &r.notes),
-            _ => whats_new(ui, &format!("Ce qui a changé dans la {}", update::VERSION), update::NOTES),
-        }
         ui.add_space(10.0);
         switch(ui, &mut self.draft.updates, "Prévenir quand une version sort", "Demande à GitHub en ouvrant cette fenêtre. Rien n'est installé sans toi.");
     }

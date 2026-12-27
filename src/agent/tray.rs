@@ -54,7 +54,7 @@ pub fn set(h: HWND, look: Look, add: bool) -> bool {
     d.hIcon = icon(matches!(look, Look::Paused | Look::Broken));
     let tip = match look {
         Look::Live => "rec : prêt à garder un clip",
-        Look::Paused => "rec : en pause",
+        Look::Paused => "rec : clips en pause",
         Look::Film => "rec : enregistrement en cours",
         Look::Broken => "rec : capture impossible, nouvel essai en cours",
     };
@@ -82,8 +82,8 @@ pub fn notify(h: HWND, title: &str, text: &str) {
 pub fn menu(h: HWND, look: Look, paused: bool) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
-        let pause = HSTRING::from(if paused { "Reprendre" } else { "Mettre en pause" });
-        let film = if look == Look::Film { w!("Arrêter l'enregistrement") } else { w!("Enregistrer l'écran") };
+        let pause = HSTRING::from(if paused { "Reprendre les clips" } else { "Mettre les clips en pause" });
+        let film = if look == Look::Film { w!("Arrêter l'enregistrement") } else { w!("Démarrer un enregistrement") };
         let _ = AppendMenuW(m, MF_STRING, 100, w!("Mes clips"));
         let _ = AppendMenuW(m, MF_STRING, 101, w!("Réglages"));
         let _ = AppendMenuW(m, MF_STRING, ipc::SAVE, w!("Sauvegarder un clip"));

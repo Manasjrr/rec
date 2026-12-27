@@ -130,14 +130,14 @@ pub fn sanitize(name: &str) -> String {
         .collect();
     let s: String = s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(60).collect();
     let s = s.trim_end_matches(['.', ' ']).to_string();
-    let stem = s.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
     let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || stem.len() == 4
             && (stem.starts_with("COM") || stem.starts_with("LPT"))
             && stem.ends_with(|c: char| c.is_ascii_digit());
     match s.as_str() {
         "" => DESKTOP.into(),
-        _ if reserved => format!("{s}_"),
+        _ if reserved => format!("_{s}"),
         _ => s,
     }
 }
@@ -257,7 +257,7 @@ mod tests {
         assert_eq!(sanitize("NieR:Automata™"), "NieR Automata");
         assert_eq!(sanitize("  R.E.P.O. "), "R.E.P.O");
         assert_eq!(sanitize("???"), DESKTOP);
-        assert_eq!(sanitize("con"), "con_");
+        assert_eq!(["con", "aux.exe", "NUL .x", "Control"].map(sanitize), ["_con", "_aux.exe", "_NUL .x", "Control"]);
     }
 
     #[test]

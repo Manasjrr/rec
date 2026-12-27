@@ -31,17 +31,17 @@ fn light(c: Color32, k: f32) -> Color32 {
 }
 
 pub fn install(ctx: &Context) {
-    let mut f = FontDefinitions::default();
-    let fallback = f.families[&FontFamily::Proportional].clone();
+    let mut f = FontDefinitions::empty();
+    // Pour les noms de jeux en grec ou en cyrillique, que les autres n'ont pas.
+    let spare = &include_bytes!("../../assets/fonts/Ubuntu-Light.ttf")[..];
+    f.font_data.insert("secours".into(), FontData::from_static(spare).into());
     for (family, name, bytes) in [
         (FontFamily::Proportional, "texte", &include_bytes!("../../assets/fonts/Barlow-Regular.ttf")[..]),
         (FontFamily::Name("demi".into()), "demi", &include_bytes!("../../assets/fonts/Barlow-Medium.ttf")[..]),
         (FontFamily::Name("titre".into()), "titre", &include_bytes!("../../assets/fonts/AveriaSerifLibre-Regular.ttf")[..]),
     ] {
         f.font_data.insert(name.into(), FontData::from_static(bytes).into());
-        let mut list = vec![name.to_string()];
-        list.extend(fallback.iter().cloned());
-        f.families.insert(family, list);
+        f.families.insert(family, vec![name.into(), "secours".into()]);
     }
     ctx.set_fonts(f);
     ctx.set_theme(Theme::Dark);

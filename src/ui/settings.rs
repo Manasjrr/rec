@@ -4,6 +4,8 @@ use super::*;
 
 /// Numéro de la page Son.
 pub const SOUND: usize = 2;
+/// Numéro de la page Raccourcis.
+pub const KEYS: usize = 3;
 /// Numéro de la page Application.
 pub const APP: usize = 4;
 /// Où commence le nom d'un raccourci : après trois touches.
@@ -124,7 +126,7 @@ impl Ui {
                     0 => self.page_clip(ui),
                     1 => self.page_image(ui),
                     SOUND => self.page_sound(ui),
-                    3 => self.page_keys(ui),
+                    KEYS => self.page_keys(ui),
                     _ => self.page_app(ui),
                 }
             });
@@ -134,7 +136,7 @@ impl Ui {
     fn page_clip(&mut self, ui: &mut egui::Ui) {
         let room = self.space(&self.draft.clips_dir.clone(), ui.ctx());
         let d = &mut self.draft;
-        value(ui, &duration_long(d.duration_s), "par clip : ce qui vient de se passer");
+        value(ui, &duration_long(d.duration_s), "dans chaque clip, juste avant ton appui");
         ui.add_space(6.0);
         let mut stops = vec![(10, "10 s"), (30, "30 s"), (60, "1 min"), (120, "2 min"), (300, "5 min"), (600, "10 min"), (1200, "20 min")];
         if d.buffer == Buffer::Disk {
@@ -198,7 +200,7 @@ impl Ui {
             }
         }
 
-        head(ui, "Enregistrer l'écran en entier");
+        head(ui, "Enregistrer une partie entière");
         let part = if free > 0 { format!(", soit {} de la place libre sur {on}", percent(hour, free)) } else { String::new() };
         note(ui, format!("Une heure d'enregistrement pèse {} au plus{part}.", size_text(hour)), SOFT);
         if room == Some(None) {
@@ -212,9 +214,9 @@ impl Ui {
         note(ui, "Au clavier ou avec les boutons de ta souris. Ils marchent aussi en jeu.", SOFT);
         for (a, name) in [
             (Action::Save, "Sauvegarder un clip"),
-            (Action::Film, "Enregistrer l'écran, puis arrêter"),
+            (Action::Film, "Démarrer un enregistrement, puis l'arrêter"),
             (Action::Short, "Sauvegarder un clip court"),
-            (Action::Pause, "Mettre rec en pause, puis reprendre"),
+            (Action::Pause, "Mettre les clips en pause, puis reprendre"),
             (Action::Open, "Ouvrir rec"),
         ] {
             self.shortcut(ui, a, name);
@@ -378,12 +380,10 @@ impl Ui {
 
     fn page_sound(&mut self, ui: &mut egui::Ui) {
         ui.add_space(-12.0);
-        head(ui, "Micro");
-        self.listen(ui);
         head(ui, "Ta voix dans les clips");
         let d = &mut self.draft;
         ui.horizontal(|ui| {
-            for (m, n) in [(Mic::Off, "Coupé"), (Mic::Mixed, "Mélangé au jeu"), (Mic::Separate, "Sur sa propre piste")] {
+            for (m, n) in [(Mic::Off, "Non"), (Mic::Mixed, "Oui"), (Mic::Separate, "Oui, sur une piste à part")] {
                 if choice(ui, n, d.mic == m) {
                     d.mic = m;
                 }
@@ -395,7 +395,10 @@ impl Ui {
             Mic::Separate => "Pratique au montage. La plupart des lecteurs ne jouent que la première piste, sans ta voix.",
         };
         note(ui, t, if d.mic == Mic::Off { GOLD } else { SOFT });
+        head(ui, "Micro");
+        self.listen(ui);
 
+        let d = &mut self.draft;
         ui.add_space(22.0);
         switch(ui, &mut d.desktop_audio, "Son du PC", "Le jeu, Discord, la musique : tout ce que tu entends.");
         switch(ui, &mut d.sound, "Son de confirmation", "Une note quand un clip est bien gardé.");
@@ -456,14 +459,17 @@ impl Ui {
                     (d.mic_id, d.mic_name) = Default::default();
                     ui.close();
                 }
-                for i in &mic.all {
-                    if !i.off.is_empty() {
-                        ui.add_enabled(false, Button::new(RichText::new(format!("{}, {}", i.name, i.off)).color(SOFT)));
-                    } else if ui.button(RichText::new(&i.name).color(ink(d.mic_id == i.id))).clicked() {
-                        (d.mic_id, d.mic_name) = (i.id.clone(), i.name.clone());
-                        ui.close();
+                let most = ui.ctx().content_rect().height() - 150.0;
+                ScrollArea::vertical().max_height(most).show(ui, |ui| {
+                    for i in &mic.all {
+                        if !i.off.is_empty() {
+                            ui.add_enabled(false, Button::new(RichText::new(format!("{}, {}", i.name, i.off)).color(SOFT)));
+                        } else if ui.button(RichText::new(&i.name).color(ink(d.mic_id == i.id))).clicked() {
+                            (d.mic_id, d.mic_name) = (i.id.clone(), i.name.clone());
+                            ui.close();
+                        }
                     }
-                }
+                });
                 ui.separator();
                 if ui.button("Ouvrir les réglages de son de Windows").clicked() {
                     library::open(Path::new("ms-settings:sound"));
@@ -480,8 +486,9 @@ impl Ui {
         let bar = Rect::from_min_max(pos2(r.left(), y - 2.0), pos2(r.left() + 320.0, y + 2.0));
         p.rect_filled(bar, 2.0, veil(36));
         p.rect_filled(Rect::from_min_size(bar.min, vec2(320.0 * e.level, 4.0)), 2.0, GOLD);
-        let mute = e.heard.is_some_and(|h| h.elapsed() > Duration::from_secs(4));
-        let t = if mute { "Rien reçu : est-il coupé sur le casque ?" } else { "Parle pour voir s'il t'entend" };
+        let refused = mic.refused();
+        let mute = refused || e.heard.is_some_and(|h| h.elapsed() > Duration::from_secs(4));
+        let t = if refused { "Occupé, ou bloqué par Windows" } else if mute { "Rien reçu : est-il coupé sur le casque ?" } else { "Parle pour voir s'il t'entend" };
         line(p, pos2(bar.right() + 16.0, y), Align2::LEFT_CENTER, t, text(14.5), if mute { EMBER } else { SOFT }, r.right() - bar.right() - 16.0 + 60.0);
     }
 

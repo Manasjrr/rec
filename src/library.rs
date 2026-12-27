@@ -45,7 +45,7 @@ pub fn is_date(s: &str) -> bool {
 }
 
 /// Heure inscrite dans `<jeu>_<date>_<HH-MM-SS>[_n]`.
-fn time_of(stem: &str, date: &str) -> String {
+pub fn time_of(stem: &str, date: &str) -> String {
     stem.rfind(date)
         .and_then(|i| stem.get(i + date.len() + 1..i + date.len() + 6))
         // Un clip renommé peut avoir n'importe quoi après sa date.
@@ -149,9 +149,17 @@ pub fn reveal(path: &Path) -> Result<()> {
     }
 }
 
+/// Au-delà de 259 caractères, Windows efface pour de bon ce qu'on lui demande de mettre à la corbeille.
+pub fn too_deep(path: &Path) -> bool {
+    wide(path).len() > 260
+}
+
 /// Met à la corbeille. Windows prévient si le disque n'en a pas ; `None` si l'utilisateur
 /// renonce alors.
 pub fn recycle(path: &Path) -> Option<bool> {
+    if too_deep(path) {
+        return Some(false);
+    }
     let mut from = wide(path);
     from.push(0); // liste terminée par deux zéros
     let mut op = SHFILEOPSTRUCTW {
@@ -195,6 +203,13 @@ pub fn ask_folder(start: PathBuf, done: impl FnOnce(Option<PathBuf>) + Send + 's
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jamais_efface_pour_de_bon() {
+        assert!(!too_deep(Path::new(&format!(r"C:\{}", "a".repeat(256)))));
+        let long = format!(r"C:\{}", "a".repeat(257));
+        assert!(too_deep(Path::new(&long)) && recycle(Path::new(&long)) == Some(false));
+    }
 
     #[test]
     fn lit_l_arborescence() {

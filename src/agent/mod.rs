@@ -146,6 +146,9 @@ fn disk(cfg: &Config) -> Result<Store, String> {
             return Err("pas assez de place sur le disque des clips. Réduis la durée ou garde-la en mémoire vive.".into());
         }
     }
+    if cfg.video_ring_bytes() as u64 > 3_500_000_000 && win::small_files(&cfg.clips_dir) {
+        return Err("le disque des clips refuse les fichiers de plus de 4 Go. Réduis la durée ou choisis un autre dossier.".into());
+    }
     Store::open(&cfg.clips_dir).map_err(|e| format!("tampon sur disque impossible : {e}"))
 }
 
@@ -365,7 +368,7 @@ impl App {
         let end = now();
         const FAILED: &str = "Clip non sauvegardé";
         let Some(sh) = self.engine.as_ref().map(|e| e.sh.clone()) else {
-            let why = if self.paused { "rec est en pause." } else { "La capture ne tourne pas en ce moment. rec réessaie." };
+            let why = if self.paused { "Les clips sont en pause." } else { "La capture ne tourne pas en ce moment. rec réessaie." };
             tray::notify(self.hwnd, FAILED, why);
             if self.cfg.sound {
                 chime(false);

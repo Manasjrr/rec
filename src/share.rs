@@ -8,6 +8,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Mutex;
+use windows::Win32::System::Power::{SetThreadExecutionState, ES_CONTINUOUS, ES_SYSTEM_REQUIRED};
 
 const SITE: &str = "https://rec.arthurtheard.com";
 const STOPPED: &str = "Envoi annulé";
@@ -137,7 +138,11 @@ fn encode(s: &str) -> String {
 
 /// Met un clip en ligne et retient son lien. `progress` reçoit la part faite, en pour cent.
 pub fn send(clip: &Path, game: &str, date: &str, stop: &AtomicBool, progress: impl FnMut(u32)) -> Result<Link, String> {
-    let link = upload(&site(), clip, game, date, stop, progress)?;
+    // Le PC ne s'endort pas au milieu d'un envoi. L'écran, lui, peut s'éteindre.
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) };
+    let sent = upload(&site(), clip, game, date, stop, progress);
+    unsafe { SetThreadExecutionState(ES_CONTINUOUS) };
+    let link = sent?;
     change(|all| all.push(link.clone())).map_err(|e| {
         log(format!("lien non retenu : {e}"));
         // Sans sa clé, il resterait en ligne sans que personne puisse l'effacer.
@@ -155,9 +160,12 @@ fn upload(site: &str, clip: &Path, game: &str, date: &str, stop: &AtomicBool, mu
     let mut f = std::fs::File::open(clip).map_err(gone)?;
     let size = f.metadata().map_err(gone)?.len();
     // Le site dit non tout de suite, plutôt qu'après des minutes d'envoi.
-    let ask = Request::new("GET", &format!("{site}/api/place?taille={size}")).map_err(offline)?;
-    ask.send(0).map_err(offline)?;
-    finish(&ask).map_err(|e| e.1)?;
+    let room = || {
+        let ask = Request::new("GET", &format!("{site}/api/place?taille={size}")).map_err(|e| (0, offline(e)))?;
+        ask.send(0).map_err(|e| (0, offline(e)))?;
+        finish(&ask)
+    };
+    room().map_err(|e| e.1)?;
     let total = u32::try_from(size).map_err(|_| "Ce clip est trop gros pour être partagé.")?;
 
     let r = Request::new("POST", &format!("{site}/api/clips")).map_err(offline)?;
@@ -179,7 +187,11 @@ fn upload(site: &str, clip: &Path, game: &str, date: &str, stop: &AtomicBool, mu
         if n == 0 {
             return Err("Ce clip a changé pendant l'envoi. Réessaie.".into());
         }
-        r.write(&buf[..n]).map_err(cut)?;
+        r.write(&buf[..n]).map_err(|e| match room() {
+            // Le site a coupé exprès : il dit pourquoi.
+            Err((code, why)) if code > 0 => why,
+            _ => cut(e),
+        })?;
         done += n as u64;
         progress((done * 100 / size) as u32);
     }
@@ -204,6 +216,20 @@ fn delete(site: &str, l: &Link) -> Result<(), String> {
         Ok(_) | Err((404, _)) => Ok(()),
         Err(e) => Err(e.1),
     }
+}
+
+/// Le site ne connaît plus ce lien, qui est alors oublié. Dans le doute, il est gardé.
+pub fn dead(l: &Link) -> bool {
+    gone(&site(), l) && change(|all| all.retain(|x| x.id != l.id)).is_ok()
+}
+
+fn gone(site: &str, l: &Link) -> bool {
+    let ask = || {
+        let r = Request::new("HEAD", &format!("{site}/c/{}", l.id))?;
+        r.send(0)?;
+        r.answer()
+    };
+    ask().is_ok_and(|code| code == 404)
 }
 
 /// Efface un clip du site, puis oublie son lien.
@@ -264,6 +290,11 @@ mod tests {
         assert!(got[0].0.starts_with("GET /api/place?taille=300000 "));
         assert!(got[1].0.starts_with("POST /api/clips ") && got[1].0.contains("X-Nom: Had%C3%A8s%20II\r\n"));
         assert!(got[1].1 == d);
+        // Un lien expiré se reconnaît ; un site en panne ou absent ne fait rien oublier.
+        let (site, t) = fake(vec![(404, "".into()), (200, "".into()), (502, "".into())]);
+        assert_eq!([(); 3].map(|_| gone(&site, &l)), [true, false, false]);
+        assert!(t.join().unwrap()[0].0.starts_with("HEAD /c/abc "));
+        assert!(!gone(&site, &l));
         assert!(got[2].0.starts_with("DELETE /api/clips/abc ") && got[2].0.contains("Authorization: Bearer secret\r\n"));
     }
 
