@@ -94,9 +94,9 @@ impl Ui {
                     self.shares.sending = None;
                     match r {
                         Ok(l) => {
-                            ctx.copy_text(l.url.clone());
+                            let copied = win::copy_text(&l.url);
                             self.shares.links.push(l);
-                            self.say("Clip en ligne, lien copié : colle-le où tu veux");
+                            self.say(if copied { "Clip en ligne, lien copié : colle-le où tu veux" } else { "Clip en ligne. Clique sur « Copier le lien » pour l'avoir" });
                         }
                         Err(e) => self.say(e),
                     }
@@ -136,9 +136,12 @@ impl Ui {
         }
     }
 
-    pub fn copy_link(&mut self, ctx: &Context, l: &Link) {
-        ctx.copy_text(l.url.clone());
-        self.say("Lien copié");
+    pub fn copy_link(&mut self, l: &Link) {
+        self.copy(&l.url, "Lien copié");
+    }
+
+    pub fn copy(&mut self, s: &str, done: &str) {
+        self.say(if win::copy_text(s) { done } else { "Windows refuse la copie pour l'instant, réessaie" });
     }
 
     pub fn open_link(&mut self, l: &Link) {
@@ -200,8 +203,7 @@ impl Ui {
                         self.open_link(l);
                     }
                     if link(ui, "Copier", 15.0, false).clicked() {
-                        let ctx = ui.ctx().clone();
-                        self.copy_link(&ctx, l);
+                        self.copy_link(l);
                     }
                     ui.min_rect().left()
                 });

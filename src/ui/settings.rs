@@ -427,40 +427,62 @@ impl Ui {
         }
         ui.ctx().request_repaint_after(Duration::from_millis(if e.mic.is_some() { 40 } else { 500 }));
 
-        let (r, _) = ui.allocate_exact_size(vec2(ui.available_width().min(600.0), 62.0), Sense::hover());
-        let p = ui.painter();
+        let wide = ui.available_width().min(600.0);
         let Some(mic) = &e.mic else {
+            let (r, _) = ui.allocate_exact_size(vec2(wide, 62.0), Sense::hover());
+            let p = ui.painter();
             line(p, r.left_top() + vec2(0.0, 4.0), Align2::LEFT_TOP, "Aucun micro trouvé", medium(16.5), EMBER, r.width());
             line(p, r.left_top() + vec2(0.0, 28.0), Align2::LEFT_TOP, "Branche-le, ou choisis-le par défaut dans les réglages de son de Windows.", text(14.5), SOFT, r.width());
             return;
         };
-        line(p, r.left_top() + vec2(0.0, 2.0), Align2::LEFT_TOP, &mic.name, medium(16.5), BONE, r.width());
-        let y = r.top() + 34.0;
+        note(ui, "Périphérique d'entrée", SOFT);
+        let usual = format!("Par défaut : {}", mic.usual);
+        let lost = !mic.hears(&d.mic_id);
+        let shown = if d.mic_id.is_empty() {
+            usual.clone()
+        } else if lost {
+            format!("{}, absent", d.mic_name)
+        } else {
+            d.mic_name.clone()
+        };
+        let menu = dropdown(ui, "Périphérique d'entrée", &shown, wide.min(480.0));
+        Popup::menu(&menu).width(menu.rect.width() - 12.0).show(|ui| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            ui.spacing_mut().button_padding = vec2(10.0, 7.0);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+            ui.with_layout(Layout::top_down_justified(Align::Min), |ui| {
+                let ink = |on| if on { GOLD } else { BONE };
+                if ui.button(RichText::new(&usual).color(ink(d.mic_id.is_empty()))).clicked() {
+                    (d.mic_id, d.mic_name) = Default::default();
+                    ui.close();
+                }
+                for i in &mic.all {
+                    if !i.off.is_empty() {
+                        ui.add_enabled(false, Button::new(RichText::new(format!("{}, {}", i.name, i.off)).color(SOFT)));
+                    } else if ui.button(RichText::new(&i.name).color(ink(d.mic_id == i.id))).clicked() {
+                        (d.mic_id, d.mic_name) = (i.id.clone(), i.name.clone());
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                if ui.button("Ouvrir les réglages de son de Windows").clicked() {
+                    library::open(Path::new("ms-settings:sound"));
+                    ui.close();
+                }
+            });
+        });
+        if lost {
+            note(ui, format!("{} n'est pas disponible : rec prend celui de Windows en attendant.", d.mic_name), EMBER);
+        }
+        let (r, _) = ui.allocate_exact_size(vec2(wide, 30.0), Sense::hover());
+        let p = ui.painter();
+        let y = r.center().y;
         let bar = Rect::from_min_max(pos2(r.left(), y - 2.0), pos2(r.left() + 320.0, y + 2.0));
         p.rect_filled(bar, 2.0, veil(36));
         p.rect_filled(Rect::from_min_size(bar.min, vec2(320.0 * e.level, 4.0)), 2.0, GOLD);
         let mute = e.heard.is_some_and(|h| h.elapsed() > Duration::from_secs(4));
         let t = if mute { "Rien reçu : est-il coupé sur le casque ?" } else { "Parle pour voir s'il t'entend" };
         line(p, pos2(bar.right() + 16.0, y), Align2::LEFT_CENTER, t, text(14.5), if mute { EMBER } else { SOFT }, r.right() - bar.right() - 16.0 + 60.0);
-
-        if !mic.hears(&d.mic_id) {
-            note(ui, format!("{} est débranché : rec prend celui de Windows en attendant.", d.mic_name), EMBER);
-        }
-        ui.horizontal_wrapped(|ui| {
-            if choice(ui, "Le micro de Windows", d.mic_id.is_empty()) {
-                (d.mic_id, d.mic_name) = Default::default();
-            }
-            for (id, name) in &mic.all {
-                if choice(ui, name, d.mic_id == *id) {
-                    (d.mic_id, d.mic_name) = (id.clone(), name.clone());
-                }
-            }
-        });
-        if d.mic_id.is_empty() {
-            note(ui, "rec suit le micro choisi dans Windows.", SOFT);
-        } else if mic.hears(&d.mic_id) {
-            note(ui, "rec garde ce micro, même si Windows en change.", SOFT);
-        }
     }
 
     fn page_app(&mut self, ui: &mut egui::Ui) {

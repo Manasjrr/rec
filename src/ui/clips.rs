@@ -272,7 +272,7 @@ impl Ui {
             Place::Online => {
                 if button(ui, "Copier le lien", Kind::Quiet, true).clicked() {
                     if let Some(l) = self.shares.of(&c.path).cloned() {
-                        self.copy_link(&ctx, &l);
+                        self.copy_link(&l);
                     }
                 }
             }
@@ -372,8 +372,7 @@ impl Ui {
                 ui.close();
             }
             if ui.button("Copier le chemin").clicked() {
-                ui.ctx().copy_text(c.path.display().to_string());
-                self.say("Chemin copié");
+                self.copy(&c.path.display().to_string(), "Chemin copié");
                 ui.close();
             }
             ui.separator();
@@ -394,7 +393,7 @@ impl Ui {
                 Place::Online => {
                     if let Some(l) = self.shares.of(&c.path).cloned() {
                         if ui.button("Copier le lien").clicked() {
-                            self.copy_link(&ctx, &l);
+                            self.copy_link(&l);
                             ui.close();
                         }
                         if ui.button("Couper en ligne").clicked() {

@@ -1,14 +1,17 @@
 //! Petits services Windows partagés.
 use std::path::{Path, PathBuf};
-use windows::core::{w, PCWSTR, PWSTR};
+use windows::core::{w, Owned, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives};
 use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData};
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Ole::CF_UNICODETEXT;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Win32::System::Registry::*;
 use windows::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, INFINITE};
-use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+use windows::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, CreateWindowExW, DestroyWindow, ASFW_ANY, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE};
 use windows::Win32::UI::Shell::{FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 
 pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
@@ -19,6 +22,48 @@ pub fn wide(s: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
 pub fn from_wide(w: &[u16]) -> String {
     let n = w.iter().position(|c| *c == 0).unwrap_or(w.len());
     String::from_utf16_lossy(&w[..n])
+}
+
+/// Met ce texte dans le presse-papiers de Windows. Celui de la fenêtre (egui) reste interne à rec.
+pub fn copy_text(s: &str) -> bool {
+    unsafe fn put(owner: HWND, text: &[u16]) -> windows::core::Result<()> {
+        unsafe {
+            // Un autre programme peut le tenir un instant.
+            let mut tries = 0;
+            while let Err(e) = OpenClipboard(Some(owner)) {
+                tries += 1;
+                if tries == 20 {
+                    return Err(e);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let r = (|| {
+                let m = Owned::new(GlobalAlloc(GMEM_MOVEABLE, size_of_val(text))?);
+                let p = GlobalLock(*m) as *mut u16;
+                if p.is_null() {
+                    return Err(windows::core::Error::from_thread());
+                }
+                p.copy_from_nonoverlapping(text.as_ptr(), text.len());
+                let _ = GlobalUnlock(*m);
+                EmptyClipboard()?;
+                SetClipboardData(CF_UNICODETEXT.0 as u32, Some(HANDLE(m.0)))?;
+                // Windows en est maintenant propriétaire.
+                std::mem::forget(m);
+                Ok(())
+            })();
+            let _ = CloseClipboard();
+            r
+        }
+    }
+    unsafe {
+        // Sans fenêtre à lui, un programme ne peut rien y déposer.
+        let Ok(h) = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WINDOW_STYLE(0), 0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None) else {
+            return false;
+        };
+        let r = put(h, &wide(s));
+        let _ = DestroyWindow(h);
+        r.inspect_err(|e| log(format!("presse-papiers : {e}"))).is_ok()
+    }
 }
 
 /// Horloge commune à l'image et au son, en unités de 100 ns (celle de WASAPI).

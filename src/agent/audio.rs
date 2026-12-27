@@ -236,15 +236,42 @@ impl Drop for Stream {
     }
 }
 
+/// Périphérique d'entrée connu de Windows.
+pub struct Input {
+    pub id: String,
+    pub name: String,
+    /// Pourquoi il ne peut pas servir ; vide s'il est prêt.
+    pub off: &'static str,
+}
+
+/// Les périphériques d'entrée, ceux qui sont prêts d'abord. Pas ceux que Windows a connus un jour.
+fn inputs(en: &IMMDeviceEnumerator) -> WResult<Vec<Input>> {
+    unsafe {
+        let list = en.EnumAudioEndpoints(eCapture, DEVICE_STATE(DEVICE_STATE_ACTIVE.0 | DEVICE_STATE_DISABLED.0 | DEVICE_STATE_UNPLUGGED.0))?;
+        let one = |i| -> WResult<Input> {
+            let d = list.Item(i)?;
+            let off = match d.GetState()? {
+                DEVICE_STATE_ACTIVE => "",
+                DEVICE_STATE_DISABLED => "désactivé dans Windows",
+                _ => "débranché",
+            };
+            Ok(Input { id: id_of(&d)?, name: name_of(&d)?, off })
+        };
+        let mut all: Vec<_> = (0..list.GetCount()?).filter_map(|i| one(i).ok()).collect();
+        all.sort_by(|a, b| (!a.off.is_empty(), &a.name).cmp(&(!b.off.is_empty(), &b.name)));
+        Ok(all)
+    }
+}
+
 /// Écoute un micro pour l'interface : son nom et son niveau. Rien n'est gardé.
 pub struct MicMeter {
     en: IMMDeviceEnumerator,
     check_at: i64,
     stream: Stream,
     want: String,
-    pub name: String,
-    /// Micros branchés : identifiant et nom.
-    pub all: Vec<(String, String)>,
+    /// Micro par défaut de Windows.
+    pub usual: String,
+    pub all: Vec<Input>,
     count: u32,
 }
 
@@ -254,12 +281,10 @@ impl MicMeter {
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let stream = Stream::open(&en, Want::Mic(want))?;
-            let name = name_of(&device(&en, Want::Mic(want))?.0)?;
-            let list = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
-            let count = list.GetCount()?;
-            let one = |i| list.Item(i).and_then(|d| Ok((id_of(&d)?, name_of(&d)?))).ok();
-            let all = (0..count).filter_map(one).collect();
-            Ok(Self { en, check_at: 0, stream, want: want.into(), name, all, count })
+            let usual = device(&en, Want::Mic("")).and_then(|d| name_of(&d.0)).unwrap_or_default();
+            let count = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?.GetCount()?;
+            let all = inputs(&en)?;
+            Ok(Self { en, check_at: 0, stream, want: want.into(), usual, all, count })
         }
     }
 
@@ -516,17 +541,22 @@ mod tests {
     fn niveau_du_micro() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let mut m = MicMeter::open("").unwrap();
-        println!("{} parmi {}", m.name, m.all.len());
-        for (id, name) in &m.all {
+        println!("{} parmi {}", m.usual, m.all.len());
+        for Input { id, name, off } in &m.all {
+            if !off.is_empty() {
+                println!("  {name}, {off}");
+                assert!(!MicMeter::open(id).unwrap().hears(id));
+                continue;
+            }
             let t = std::time::Instant::now();
             let c = MicMeter::open(id).unwrap();
-            assert!(c.hears(id) && c.name == *name, "{name}");
+            assert!(c.hears(id), "{name}");
             println!("  {name} ({} ms)", t.elapsed().as_millis());
         }
         // Micro débranché : celui de Windows, sans se faire passer pour l'autre.
         let absent = "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}";
         let c = MicMeter::open(absent).unwrap();
-        assert!(c.name == m.name && !c.hears(absent) && c.wants(absent));
+        assert!(c.stream.id == m.stream.id && !c.hears(absent) && c.wants(absent));
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(500));
             println!("{:.5}", m.peak().unwrap());

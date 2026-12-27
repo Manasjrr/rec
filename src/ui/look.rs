@@ -275,6 +275,23 @@ pub fn choice(ui: &mut egui::Ui, s: &str, on: bool) -> bool {
     resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
 }
 
+/// Bouton d'un menu déroulant : le choix en cours, coupé s'il est trop long, et un chevron.
+pub fn dropdown(ui: &mut egui::Ui, name: &str, s: &str, width: f32) -> Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
+    resp.widget_info(|| WidgetInfo::labeled(Role::ComboBox, true, format!("{name} : {s}")));
+    let open = Popup::is_id_open(ui.ctx(), Popup::default_response_id(&resp));
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || open, 0.12);
+    let p = ui.painter();
+    p.rect_filled(r, 5.0, veil(8 + (16.0 * h) as u8));
+    p.rect_stroke(r, 5.0, Stroke::new(1.0, if open { alpha(GOLD, 0.85) } else { veil(40 + (40.0 * h) as u8) }), StrokeKind::Inside);
+    line(p, r.left_center() + vec2(15.0, 0.0), Align2::LEFT_CENTER, s, medium(15.5), BONE, width - 56.0);
+    let c = r.right_center() - vec2(20.0, 0.0);
+    let k = if open { -3.0 } else { 3.0 };
+    p.line(vec![c + vec2(-5.0, -k), c + vec2(0.0, k), c + vec2(5.0, -k)], Stroke::new(1.5, lerp_color(SOFT, BONE, h)));
+    focus(p, &resp, r, 5.0);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
+
 /// Choix expliqué : un nom, puis ce qu'il implique.
 pub fn card(ui: &mut egui::Ui, name: &str, lines: &str, width: f32, on: bool) -> bool {
     let g = ui.painter().layout(lines.into(), text(14.5), if on { BONE } else { SOFT }, width - 32.0);
