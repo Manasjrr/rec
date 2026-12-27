@@ -40,13 +40,13 @@ la place de ceux de Windows.
 | | rec | ShadowPlay | Medal |
 |---|---|---|---|
 | Mémoire vive | **50 à 60 Mo** | 245 Mo | [100 à 400 Mo](https://medal.tv/features) |
-| Taille | **6,6 Mo** | 611 Mo | 131 Mo |
+| Taille | **6,7 Mo** | 611 Mo | 131 Mo |
 | Clip le plus long | **1 h** | [20 min](https://www.digitaltrends.com/computing/use-nvidia-shadowplay-for-recording-gameplay/) | [10 min](https://medal.tv/features) |
 | Où attendent tes minutes | disque ou mémoire vive | [disque](https://nlog.us/articles/is-nvidia-instant-replay-wearing-out-your-ssd) | [disque ou mémoire vive](https://support.medal.tv/support/solutions/articles/48001165759-what-is-the-recording-buffer-) |
 | Images perdues en jeu | 1 à 2 % | [1 à 3 %](https://gamerhardware.org/how-to-record-gameplay-pc/) | [4 à 8 %](https://gamerhardware.org/how-to-record-gameplay-pc/) |
 | Cartes graphiques | NVIDIA, AMD, Intel | NVIDIA | [NVIDIA, AMD, Intel](https://medal.tv/features) |
 | Publicité, filigrane | aucun | aucun | [oui, sauf abonnement](https://medal.tv/premium) |
-| Montage et partage en ligne | bientôt | non | oui |
+| Montage et partage en ligne | oui | non | oui |
 
 Comment c'est mesuré : [docs/ANALYSE.md](docs/ANALYSE.md#7-comparatif-du-readme).
 
@@ -57,6 +57,8 @@ Comment c'est mesuré : [docs/ANALYSE.md](docs/ANALYSE.md#7-comparatif-du-readme
 - **Un clip des dernières minutes**, de 10 s à 1 h, avec le son du PC et ton micro
 - **L'enregistrement d'une partie entière** : Ctrl + F9 pour commencer, puis pour arrêter. Si rec
   plante, il est récupéré au lancement
+- **Le partage par un lien** : ton clip se regarde dans le navigateur ou dans Discord, et chacun peut en
+  couper le bon moment, sans perte de qualité
 - **Des raccourcis au choix**, au clavier ou à la souris, même en jeu
 - **Des clips rangés tout seuls**, par jeu puis par date
 - **La qualité que tu veux** : définition, images par seconde, débit, H.264, HEVC ou AV1
@@ -77,6 +79,17 @@ gratuit chez Microsoft.
 (efface ton nom s'il apparaît dans un dossier).
 
 rec s'installe près de l'horloge : clic gauche pour les clips, clic droit pour le menu.
+
+<details>
+<summary>Partage par un lien</summary>
+
+Aucun clip ne part de ton PC sans que tu cliques sur « Partager ». Il est alors copié sur
+rec.arthurtheard.com, et toute personne qui a le lien peut le voir. Tes liens sont dans
+Réglages › Application : tu peux les copier, ou les supprimer quand tu veux.
+
+Un clip peut faire jusqu'à 1 Go. Un lien que personne n'ouvre pendant 30 jours s'efface.
+
+</details>
 
 <details>
 <summary>Mise à jour</summary>
@@ -139,6 +152,8 @@ envoyer l'étiquette `v` suivie du numéro. GitHub teste, compile et publie
 | `src/agent/game.rs` | détection du jeu |
 | `src/agent/keys.rs` | raccourcis du clavier et de la souris |
 | `src/update.rs` | recherche, vérification et installation des mises à jour |
+| `src/share.rs`, `src/ui/share.rs` | partage d'un clip par un lien |
+| `src/http.rs` | échanges avec GitHub et le site de partage |
 | `src/main.rs` | choix entre l'agent, la fenêtre et les commandes |
 | `src/ui/mod.rs` | fenêtre, barre du haut, mémoire et sauvegarde |
 | `src/ui/clips.rs`, `settings.rs` | bibliothèque et réglages |

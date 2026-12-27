@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::mem::ManuallyDrop;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
-use windows::core::Result as WResult;
+use windows::core::{Result as WResult, HSTRING};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::MediaFoundation::*;
@@ -147,20 +147,46 @@ struct Source {
     line: Timeline,
 }
 
-fn device(en: &IMMDeviceEnumerator, mic: bool) -> WResult<(IMMDevice, String)> {
+/// Ce qu'une source doit écouter.
+#[derive(Clone, Copy)]
+enum Want<'a> {
+    /// Sortie par défaut de Windows.
+    Pc,
+    /// Micro de cet identifiant ; celui de Windows s'il est vide, débranché ou désactivé.
+    Mic(&'a str),
+}
+
+fn id_of(d: &IMMDevice) -> WResult<String> {
     unsafe {
-        let d = en.GetDefaultAudioEndpoint(if mic { eCapture } else { eRender }, eConsole)?;
         let id = d.GetId()?;
         let s = id.to_string().unwrap_or_default();
         CoTaskMemFree(Some(id.0 as _));
-        Ok((d, s))
+        Ok(s)
+    }
+}
+
+fn name_of(d: &IMMDevice) -> WResult<String> {
+    unsafe { Ok(d.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string()) }
+}
+
+fn device(en: &IMMDeviceEnumerator, want: Want) -> WResult<(IMMDevice, String)> {
+    unsafe {
+        if let Want::Mic(id) = want {
+            let chosen = (!id.is_empty()).then(|| en.GetDevice(&HSTRING::from(id)).ok()).flatten();
+            if let Some(d) = chosen.filter(|d| d.GetState().is_ok_and(|s| s == DEVICE_STATE_ACTIVE)) {
+                return Ok((d, id.into()));
+            }
+        }
+        let d = en.GetDefaultAudioEndpoint(if matches!(want, Want::Mic(_)) { eCapture } else { eRender }, eConsole)?;
+        let id = id_of(&d)?;
+        Ok((d, id))
     }
 }
 
 impl Stream {
-    fn open(en: &IMMDeviceEnumerator, mic: bool) -> WResult<Self> {
+    fn open(en: &IMMDeviceEnumerator, want: Want) -> WResult<Self> {
         unsafe {
-            let (d, id) = device(en, mic)?;
+            let (d, id) = device(en, want)?;
             let client: IAudioClient = d.Activate(CLSCTX_ALL, None)?;
             let fmt = WAVEFORMATEX {
                 wFormatTag: 3, // WAVE_FORMAT_IEEE_FLOAT
@@ -172,7 +198,7 @@ impl Stream {
                 cbSize: 0,
             };
             let mut flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-            if !mic {
+            if matches!(want, Want::Pc) {
                 flags |= AUDCLNT_STREAMFLAGS_LOOPBACK;
             }
             // Tampon de 2 s : ouvrir l'autre source peut bloquer ce fil un long moment, un
@@ -210,33 +236,51 @@ impl Drop for Stream {
     }
 }
 
-/// Écoute le micro par défaut pour l'interface : son nom et son niveau. Rien n'est gardé.
+/// Écoute un micro pour l'interface : son nom et son niveau. Rien n'est gardé.
 pub struct MicMeter {
     en: IMMDeviceEnumerator,
     check_at: i64,
     stream: Stream,
+    want: String,
     pub name: String,
+    /// Micros branchés : identifiant et nom.
+    pub all: Vec<(String, String)>,
+    count: u32,
 }
 
 impl MicMeter {
-    /// COM doit déjà être initialisé sur ce fil.
-    pub fn open() -> WResult<Self> {
+    /// `want` : identifiant du micro, vide pour celui de Windows. COM doit déjà être initialisé sur ce fil.
+    pub fn open(want: &str) -> WResult<Self> {
         unsafe {
             let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-            let stream = Stream::open(&en, true)?;
-            let name = device(&en, true)?.0.OpenPropertyStore(STGM_READ)?.GetValue(&PKEY_Device_FriendlyName)?.to_string();
-            Ok(Self { en, check_at: 0, stream, name })
+            let stream = Stream::open(&en, Want::Mic(want))?;
+            let name = name_of(&device(&en, Want::Mic(want))?.0)?;
+            let list = en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?;
+            let count = list.GetCount()?;
+            let one = |i| list.Item(i).and_then(|d| Ok((id_of(&d)?, name_of(&d)?))).ok();
+            let all = (0..count).filter_map(one).collect();
+            Ok(Self { en, check_at: 0, stream, want: want.into(), name, all, count })
         }
     }
 
+    /// Écoute bien ce qui est demandé, et non un remplaçant ou un choix d'avant.
+    pub fn hears(&self, want: &str) -> bool {
+        self.want == want && (want.is_empty() || self.stream.id == want)
+    }
+
+    pub fn wants(&self, want: &str) -> bool {
+        self.want == want
+    }
+
     /// Plus forte valeur reçue depuis le dernier appel, de 0 à 1. Une erreur
-    /// signale un micro débranché ou remplacé.
+    /// signale un micro branché, débranché ou remplacé.
     pub fn peak(&mut self) -> WResult<f32> {
         // Quatre fois par seconde suffit : cette lecture bloque 2,4 ms, à chaque image sinon.
         let t = now();
         if t >= self.check_at {
             self.check_at = t + 2_500_000;
-            if device(&self.en, true)?.1 != self.stream.id {
+            let count = unsafe { self.en.EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)?.GetCount()? };
+            if count != self.count || device(&self.en, Want::Mic(&self.want))?.1 != self.stream.id {
                 return Err(AUDCLNT_E_DEVICE_INVALIDATED.into());
             }
         }
@@ -394,6 +438,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
     let mut encoders = layout.iter().map(|_| Aac::new(done)).collect::<WResult<Vec<_>>>()?;
     let (mut mix, mut pcm) = (Vec::new(), Vec::new());
     let mut check_at = now() + 20_000_000;
+    let want = |mic| if mic { Want::Mic(&cfg.mic_id) } else { Want::Pc };
     while !sh.stop.load(Relaxed) {
         std::thread::sleep(POLL);
         let t = now();
@@ -403,7 +448,7 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
         }
         for s in &mut sources {
             if s.stream.is_none() && t >= s.retry_at {
-                match Stream::open(&en, s.mic) {
+                match Stream::open(&en, want(s.mic)) {
                     Ok(st) => {
                         s.line.reset();
                         s.stream = Some(st);
@@ -417,8 +462,8 @@ pub fn run(cfg: &Config, sh: &Shared) -> Result<(), super::video::Error> {
                 }
             }
             if let Some(st) = &s.stream {
-                // Suit le périphérique par défaut (casque branché, sortie changée…).
-                let moved = check && device(&en, s.mic).is_ok_and(|d| d.1 != st.id);
+                // Suit le périphérique par défaut (casque branché, sortie changée…) ou le micro choisi.
+                let moved = check && device(&en, want(s.mic)).is_ok_and(|d| d.1 != st.id);
                 let line = &mut s.line;
                 let r = st.pump(|at, n, pcm| {
                     let t = now();
@@ -470,8 +515,18 @@ mod tests {
     #[ignore = "demande un vrai micro"]
     fn niveau_du_micro() {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        let mut m = MicMeter::open().unwrap();
-        println!("{}", m.name);
+        let mut m = MicMeter::open("").unwrap();
+        println!("{} parmi {}", m.name, m.all.len());
+        for (id, name) in &m.all {
+            let t = std::time::Instant::now();
+            let c = MicMeter::open(id).unwrap();
+            assert!(c.hears(id) && c.name == *name, "{name}");
+            println!("  {name} ({} ms)", t.elapsed().as_millis());
+        }
+        // Micro débranché : celui de Windows, sans se faire passer pour l'autre.
+        let absent = "{0.0.1.00000000}.{00000000-0000-0000-0000-000000000000}";
+        let c = MicMeter::open(absent).unwrap();
+        assert!(c.name == m.name && !c.hears(absent) && c.wants(absent));
         for _ in 0..6 {
             std::thread::sleep(Duration::from_millis(500));
             println!("{:.5}", m.peak().unwrap());

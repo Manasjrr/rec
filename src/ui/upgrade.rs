@@ -95,6 +95,29 @@ impl News {
     }
 }
 
+/// Les nouveautés d'une version, le début de chacune en clair.
+fn whats_new(ui: &mut egui::Ui, name: &str, notes: &str) {
+    let list = update::changes(notes);
+    if list.is_empty() {
+        return;
+    }
+    ui.add_space(10.0);
+    ui.label(RichText::new(name).font(medium(16.5)));
+    for parts in list {
+        let mut j = text::LayoutJob::default();
+        for (i, s) in parts.iter().enumerate() {
+            let (font, color) = if i % 2 == 1 { (medium(15.0), BONE) } else { (text(15.0), SOFT) };
+            j.append(s, 0.0, TextFormat { font_id: font, color, ..Default::default() });
+        }
+        j.wrap.max_width = ui.available_width().min(640.0) - 18.0;
+        let g = ui.painter().layout_job(j);
+        let (r, resp) = ui.allocate_exact_size(g.size() + vec2(18.0, 2.0), Sense::hover());
+        resp.widget_info(|| WidgetInfo::labeled(Role::Label, true, parts.concat()));
+        ui.painter().circle_filled(r.left_top() + vec2(4.0, 11.0), 2.5, GOLD);
+        ui.painter().galley(r.min + vec2(18.0, 0.0), g, SOFT);
+    }
+}
+
 impl Ui {
     pub fn upgrades(&mut self, ui: &mut egui::Ui) {
         head(ui, "Mises à jour");
@@ -157,7 +180,11 @@ impl Ui {
                 library::open(Path::new(update::PAGE));
             }
         });
-        ui.add_space(6.0);
+        match &self.news.state {
+            State::Found(r) => whats_new(ui, &format!("Ce qui change dans la {}", r.version), &r.notes),
+            _ => whats_new(ui, &format!("Ce qui a changé dans la {}", update::VERSION), update::NOTES),
+        }
+        ui.add_space(10.0);
         switch(ui, &mut self.draft.updates, "Prévenir quand une version sort", "Demande à GitHub en ouvrant cette fenêtre. Rien n'est installé sans toi.");
     }
 }

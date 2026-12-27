@@ -380,6 +380,7 @@ impl Ui {
         ui.add_space(-12.0);
         head(ui, "Micro");
         self.listen(ui);
+        head(ui, "Ta voix dans les clips");
         let d = &mut self.draft;
         ui.horizontal(|ui| {
             for (m, n) in [(Mic::Off, "Coupé"), (Mic::Mixed, "Mélangé au jeu"), (Mic::Separate, "Sur sa propre piste")] {
@@ -402,10 +403,13 @@ impl Ui {
 
     /// Le micro trouvé et son niveau en direct, pour voir qu'il capte.
     fn listen(&mut self, ui: &mut egui::Ui) {
-        let e = &mut self.ear;
+        let (e, d) = (&mut self.ear, &mut self.draft);
         let t = Instant::now();
+        if e.mic.as_ref().is_some_and(|m| !m.wants(&d.mic_id)) {
+            (e.mic, e.retry) = (None, None);
+        }
         if e.mic.is_none() && e.retry.is_none_or(|r| t >= r) {
-            e.mic = MicMeter::open().ok();
+            e.mic = MicMeter::open(&d.mic_id).ok();
             e.retry = Some(t + Duration::from_secs(2));
             e.heard = Some(t);
         }
@@ -438,6 +442,25 @@ impl Ui {
         let mute = e.heard.is_some_and(|h| h.elapsed() > Duration::from_secs(4));
         let t = if mute { "Rien reçu : est-il coupé sur le casque ?" } else { "Parle pour voir s'il t'entend" };
         line(p, pos2(bar.right() + 16.0, y), Align2::LEFT_CENTER, t, text(14.5), if mute { EMBER } else { SOFT }, r.right() - bar.right() - 16.0 + 60.0);
+
+        if !mic.hears(&d.mic_id) {
+            note(ui, format!("{} est débranché : rec prend celui de Windows en attendant.", d.mic_name), EMBER);
+        }
+        ui.horizontal_wrapped(|ui| {
+            if choice(ui, "Le micro de Windows", d.mic_id.is_empty()) {
+                (d.mic_id, d.mic_name) = Default::default();
+            }
+            for (id, name) in &mic.all {
+                if choice(ui, name, d.mic_id == *id) {
+                    (d.mic_id, d.mic_name) = (id.clone(), name.clone());
+                }
+            }
+        });
+        if d.mic_id.is_empty() {
+            note(ui, "rec suit le micro choisi dans Windows.", SOFT);
+        } else if mic.hears(&d.mic_id) {
+            note(ui, "rec garde ce micro, même si Windows en change.", SOFT);
+        }
     }
 
     fn page_app(&mut self, ui: &mut egui::Ui) {

@@ -82,6 +82,9 @@ pub struct Config {
     pub cursor: bool,
     pub desktop_audio: bool,
     pub mic: Mic,
+    /// Micro choisi, et son nom pour l'annoncer s'il est débranché ; vides pour celui de Windows.
+    pub mic_id: String,
+    pub mic_name: String,
     pub hotkey: Hotkey,
     /// Commence ou arrête un film.
     pub film_hotkey: Hotkey,
@@ -110,6 +113,8 @@ impl Default for Config {
             cursor: true,
             desktop_audio: true,
             mic: Mic::Off,
+            mic_id: String::new(),
+            mic_name: String::new(),
             hotkey: Hotkey { mods: 0x0002, vk: 0x77 }, // Ctrl+F8
             film_hotkey: Hotkey { mods: 0x0002, vk: 0x78 }, // Ctrl+F9
             short_hotkey: Hotkey::NONE,
@@ -265,6 +270,7 @@ impl Config {
             && self.cursor == o.cursor
             && self.desktop_audio == o.desktop_audio
             && self.mic == o.mic
+            && (self.mic == Mic::Off || self.mic_id == o.mic_id)
     }
 }
 
@@ -280,6 +286,15 @@ mod tests {
         assert_eq!(c.hotkey, Hotkey { mods: 2, vk: 120 });
         assert!(!c.film_hotkey.is_set() && !c.short_hotkey.is_set());
         assert!(c.updates && c.short_s == 30);
+    }
+
+    /// Changer de micro ne vide la mémoire que s'il est enregistré.
+    #[test]
+    fn micro_choisi() {
+        let a = Config { mic: Mic::Mixed, ..Config::default() };
+        assert!(!a.same_capture(&Config { mic_id: "x".into(), ..a.clone() }));
+        let a = Config::default();
+        assert!(a.same_capture(&Config { mic_id: "x".into(), ..a.clone() }));
     }
 
     /// Sans choix enregistré, le mode le plus léger en mémoire. Un choix fait est gardé.

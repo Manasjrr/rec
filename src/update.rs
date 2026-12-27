@@ -64,6 +64,31 @@ struct Remote {
     sha256: String,
 }
 
+/// Nouveautés de cette version-ci.
+pub const NOTES: &str = include_str!("../docs/NOUVEAUTES.md");
+
+/// Les nouveautés d'une version, une par ligne : la liste qui ouvre ses notes. Dans chacune, les
+/// morceaux d'indice impair étaient en gras.
+pub fn changes(notes: &str) -> Vec<Vec<String>> {
+    let lines = notes.lines().map(str::trim).skip_while(|l| !l.starts_with("- "));
+    let list = lines.take_while(|l| l.starts_with("- ")).take(12);
+    list.map(|l| l[2..].chars().take(400).collect::<String>().split("**").map(plain).collect()).collect()
+}
+
+/// Texte sans adresses ni signes de mise en forme : `[ici](https://…)` devient `ici`.
+fn plain(s: &str) -> String {
+    let (mut out, mut rest) = (String::new(), s);
+    while let Some((before, name, after)) = rest.split_once("](").and_then(|(a, b)| {
+        let (before, name) = a.rsplit_once('[')?;
+        Some((before, name, b.split_once(')')?.1))
+    }) {
+        out += before;
+        out += name;
+        rest = after;
+    }
+    (out + rest).replace('`', "")
+}
+
 fn numbers(v: &str) -> Option<[u32; 3]> {
     let mut p = v.trim_start_matches('v').split('.').map(|x| x.parse().ok());
     let n = [p.next()??, p.next()??, p.next()??];
@@ -340,6 +365,16 @@ mod tests {
         assert!(check().is_ok());
         assert!(get(PAGE, 4 << 20, |_| {}).unwrap().is_some_and(|d| d.len() > 1000));
         assert!(get(PAGE, 1000, |_| {}).is_err());
+    }
+
+    #[test]
+    fn nouveautes_lisibles() {
+        let n = changes("Bonjour\n\n- **Un lien** : voir [la page](https://x.y/z) et `ça`.\r\n- Deux\n\n**Installer :** non\n- pas ça");
+        assert_eq!(n, [vec!["".to_string(), "Un lien".into(), " : voir la page et ça.".into()], vec!["Deux".into()]]);
+        assert!(changes("rien").is_empty() && changes("- [a](b").len() == 1);
+        // Les notes de cette version se lisent dans la fenêtre.
+        let mine = changes(NOTES);
+        assert!(mine.len() >= 2 && mine.iter().flatten().all(|s| !s.contains(['*', '[', '`'])), "{mine:?}");
     }
 
     #[test]
