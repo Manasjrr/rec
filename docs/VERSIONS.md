@@ -2,6 +2,10 @@
 
 Affiché dans rec, Réglages › Application. La première est celle du programme.
 
+## 0.6.1, 1er janvier 2027
+
+- **Le son du clip part dès ton appui**, sans attendre la fin de l'écriture sur le disque. Si le clip échoue, tu entends une note plus grave.
+
 ## 0.6.0, 27 décembre 2026
 - **Nouveau montage** sur la page du lien : déplace tout le passage, zoome, règle image par image, annule un geste, enlève le son.
 - **Bouton « Couper »** sur chaque clip. La page s'ouvre dans ton navigateur une fois le clip en ligne.

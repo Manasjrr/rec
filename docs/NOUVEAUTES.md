@@ -1,3 +1,7 @@
+- **Le son du clip part dès ton appui**, sans attendre la fin de l'écriture sur le disque. Si le clip échoue, tu entends une note plus grave.
+
+Nouveau depuis la 0.5.1 :
+
 - **Nouveau montage** sur la page du lien : déplace tout le passage, zoome, règle image par image, annule un geste, enlève le son.
 - **Bouton « Couper »** sur chaque clip. La page s'ouvre dans ton navigateur une fois le clip en ligne.
 - **« Ce qui a changé »**, dans Réglages › Application : les nouveautés de toutes les versions, celles que tu as sautées en premier.

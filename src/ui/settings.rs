@@ -401,7 +401,7 @@ impl Ui {
         let d = &mut self.draft;
         ui.add_space(22.0);
         switch(ui, &mut d.desktop_audio, "Son du PC", "Le jeu, Discord, la musique : tout ce que tu entends.");
-        switch(ui, &mut d.sound, "Son de confirmation", "Une note quand un clip est bien gardé.");
+        switch(ui, &mut d.sound, "Son de confirmation", "Une note dès que tu demandes un clip. Une autre, plus grave, s'il échoue.");
     }
 
     /// Le micro trouvé et son niveau en direct, pour voir qu'il capte.

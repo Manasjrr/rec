@@ -135,6 +135,11 @@ fn snapshot(r: &Mutex<Ring>) -> Vec<Meta> {
     }
 }
 
+/// Il y a de quoi faire un clip.
+pub fn ready(sh: &Shared) -> bool {
+    sh.video_info.get().is_some() && sh.video.lock().unwrap().metas().len() > 0
+}
+
 /// Enregistre les `seconds` secondes précédant `end` (horloge commune).
 pub fn save(sh: &Shared, end: i64, seconds: u32, place: &Place) -> Result<(PathBuf, f64), String> {
     let info = sh.video_info.get().ok_or("la capture n'a pas encore démarré")?;

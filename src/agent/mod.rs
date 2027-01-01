@@ -376,6 +376,11 @@ impl App {
             return;
         };
         let hold = clip::Hold::new(sh.clone());
+        // Répond à l'appui : recopier un gros clip prend plusieurs secondes sur un disque lent.
+        // Ses minutes sont déjà retenues ; un échec se fait entendre ensuite.
+        if self.cfg.sound && clip::ready(&sh) {
+            chime(true);
+        }
         let t = win::local_time();
         let place = clip::Place {
             root: self.cfg.clips_dir.clone(),
@@ -398,8 +403,8 @@ impl App {
                     tray::notify(HWND(h as _), FAILED, &phrase(e));
                 }
             }
-            if sound {
-                chime(r.is_ok());
+            if sound && r.is_err() {
+                chime(false);
             }
         }));
     }

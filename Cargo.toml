@@ -1,6 +1,6 @@
 [package]
 name = "rec"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 description = "Enregistreur d'écran léger avec clips instantanés"
 license = "MIT"
